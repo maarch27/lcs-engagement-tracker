@@ -4,10 +4,11 @@ const IG_RE = /https?:\/\/(?:www\.)?(?:instagram\.com|instagr\.am)\/\S+/ig;
 
 const HOUR_MS = 60 * 60 * 1000;
 const MIN_COMMENT_WORDS = 3;
+const MAX_WARNINGS = 4; // warnings per calendar month before the posting limit applies
 const WARN_AFTER_MS = 24 * HOUR_MS; // members have 24 hours to engage; checked at the next 21:00 Georgia run
 const CLOSE_AFTER_MS = 48 * HOUR_MS; // links stay open for catch-up for 48 hours, then close
 
-const RULES_TEXT = "💗 STAR LINKS RULES\n\n1. Links are open Monday to Saturday (Georgia time). Sunday is Saves day; links reopen Monday 00:00.\n2. The Links chat shows one board of open posts. Tap its button to open the bot: it shows you each post to engage with.\n3. For each post: like it, write a comment of at least 3 words (emojis only if the post says so), and send that comment to the bot. Use a different comment for every post.\n4. When you have engaged with every post, send your own link to the bot. The bot checks it and adds it to the board. Links dropped straight into the group are removed.\n5. You have 24 hours. Every day at 21:00 Georgia time the bot checks and warns members who did not engage. Posts stay open for catch-up for 48 hours.\n6. Saves: every Sunday (00:00 to 24:00 Georgia time) send the bot a screenshot of your saved folder.\n7. One link per 24 hours. 5 warnings in a calendar month means a posting limit until next month.\n\nNote: Instagram does not let the bot see likes, comments or saves, so these are your honest reports. Admins may spot-check.";
+const RULES_TEXT = "💗 STAR LINKS RULES\n\n1. Links are open Monday to Saturday (Georgia time). Sunday is Saves day; links reopen Monday 00:00.\n2. The Links chat shows one board of open posts. Tap its button to open the bot: it shows you each post to engage with.\n3. For each post: like it, write a comment of at least 3 words (emojis only if the post says so), and send that comment to the bot. Use a different comment for every post.\n4. When you have engaged with every post, send your own link to the bot. The bot checks it and adds it to the board. Links dropped straight into the group are removed.\n5. You have 24 hours. Every day at 21:00 Georgia time the bot checks and warns members who did not engage. Posts stay open for catch-up for 48 hours.\n6. Saves: every Sunday (00:00 to 24:00 Georgia time) send a screen recording of your saved folder (in Star Saves or to the bot).\n7. One link per 24 hours. 4 warnings in a calendar month means a posting limit until next month.\n\nNote: Instagram does not let the bot see likes, comments or saves, so these are your honest reports. Admins may spot-check.";
 const WELCOME_TEXT = "👋 Welcome to Star Links!\n\nPress /start here in this chat to open your menu, and read the rules below. The bot stays quiet in the group: reminders, warnings and your open posts all come to you privately here.\n\n" + RULES_TEXT;
 
 let PROOF_REQUIRED = false; // set per request from env.REQUIRE_PROOF ("1" = members must send screenshot proof; default is one-tap reports)
@@ -157,16 +158,43 @@ function isSundayGeorgia(date = new Date()) {
   return new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Tbilisi", weekday: "short" }).format(date) === "Sun";
 }
 function botLink(botUsername, start) { return botUsername ? "https://t.me/" + botUsername + (start ? "?start=" + start : "") : ""; }
+const NOTICE_LIFETIME_MS = 10 * 60 * 1000;
 async function cleanupNotices(env, force = false) {
   const notices = await loadGlobal(env, "notices", []);
   if (!notices.length) return;
   const keep = [];
   for (const n of notices) {
-    if (force || Date.now() - new Date(n.at).getTime() > 2 * 60 * 1000) await telegram(env, "deleteMessage", { chat_id: n.chatId, message_id: n.messageId });
+    const due = n.deleteAt ? new Date(n.deleteAt).getTime() : new Date(n.at).getTime() + NOTICE_LIFETIME_MS;
+    if (force || Date.now() >= due) await telegram(env, "deleteMessage", { chat_id: n.chatId, message_id: n.messageId });
     else keep.push(n);
   }
   await saveGlobal(env, "notices", keep);
 }
+async function postClickNotice(env, chatId, text, start, buttonText) {
+  // A short group message with one button that opens the bot. It removes itself 10 minutes after it was posted,
+  // or 10 minutes after the member clicked it (whichever is later).
+  const botUsername = await loadGlobal(env, "botUsername", "");
+  if (!botUsername) return null;
+  const key = String(Date.now()).slice(-9);
+  const sentMsg = await tgJson(env, "sendMessage", { chat_id: chatId, text, disable_web_page_preview: true, reply_markup: { inline_keyboard: [[{ text: buttonText || "👉 Open the bot", url: botLink(botUsername, start + "_" + key) }]] } });
+  if (sentMsg.ok && sentMsg.result) {
+    const notices = await loadGlobal(env, "notices", []);
+    notices.push({ key, chatId, messageId: sentMsg.result.message_id, at: dateNow(), deleteAt: new Date(Date.now() + NOTICE_LIFETIME_MS).toISOString() });
+    await saveGlobal(env, "notices", notices.slice(-50));
+  }
+  return sentMsg;
+}
+async function markNoticeClicked(env, key) {
+  const notices = await loadGlobal(env, "notices", []);
+  const n = notices.find(x => x.key === key);
+  if (!n) return;
+  n.clickedAt = dateNow();
+  n.deleteAt = new Date(Date.now() + NOTICE_LIFETIME_MS).toISOString();
+  await saveGlobal(env, "notices", notices);
+}
+const GROUP_ASKS = { "/start": "go", "/menu": "go", "/help": "go", "/go": "go", "/links": "go", "/link": "go", "/posts": "go", "/bot": "go", "/admins": "admins", "/rules": "rules" };
+const WORD_ASKS = { "bot": "go", "the bot": "go", "bot link": "go", "link": "go", "links": "go", "admin": "admins", "admins": "admins", "rules": "rules", "rule": "rules" };
+const ASK_TEXT = { go: "👉 Tap below to open the bot: engage with the posts and drop your link.", admins: "🛡 Tap below to see the admins.", rules: "📜 Tap below to read the rules." };
 async function refreshBoard(env) {
   // One tidy board message in the Links chat listing every open post. It is edited in place, never re-posted per link.
   if (!env.LINK_CHAT_ID || !env.LCS_DATA) return;
@@ -201,7 +229,7 @@ async function submitLink(env, user, text) {
   if (isSundayGeorgia(new Date())) return { status: "closed", text: "🗓 Links are closed on Sundays (Saves day). You can drop your link from Monday 00:00 Georgia time. Today, send me a screenshot of your saved folder instead." };
   const data = await load(env, env.LINK_CHAT_ID);
   const limits = await loadGlobal(env, "limits", {});
-  if (limits[String(user.id)] && limits[String(user.id)].untilMonth === monthKey()) return { status: "limit", text: "⛔ Your posting limit is active because you reached 5 warnings this month. Contact an admin if you need help." };
+  if (limits[String(user.id)] && limits[String(user.id)].untilMonth === monthKey()) return { status: "limit", text: "⛔ Your posting limit is active because you reached " + MAX_WARNINGS + " warnings this month. Contact an admin if you need help." };
   const approvals = await loadGlobal(env, "postApprovals", {});
   const approval = approvals[String(user.id)];
   const lastPost = (data.tasks || []).filter(t => String(t.posterId) === String(user.id) && t.status !== "rejected").sort((x, y) => new Date(y.at) - new Date(x.at))[0];
@@ -211,7 +239,7 @@ async function submitLink(env, user, text) {
   const graceMs = (Number(env.ENGAGE_GRACE_HOURS) >= 0 && env.ENGAGE_GRACE_HOURS !== undefined && env.ENGAGE_GRACE_HOURS !== "" ? Number(env.ENGAGE_GRACE_HOURS) : 0) * HOUR_MS;
   const isAdm = await isAdmin(env, env.LINK_CHAT_ID, user.id, user.username);
   const owed = isAdm ? [] : tasksOwedBy(data, user.id, Date.now(), graceMs);
-  if (owed.length) return { status: "owed", owed, text: "🛑 Not yet. Engage first, then drop your link. You still have " + owed.length + " post(s) to engage with. Send /go and I will show them one by one." };
+  if (owed.length) return { status: "owed", owed, text: "🛑 Nothing was added. You haven't engaged with these post(s) yet:\n\n" + owed.slice(0, 15).map((t, i) => (i + 1) + ") " + t.url).join("\n") + (owed.length > 15 ? "\n…and " + (owed.length - 15) + " more" : "") + "\n\nEngage with them first, then send your link again." };
   if ((data.tasks || []).some(t => t.url === postLink && isLiveTask(t, Date.now()))) return { status: "duplicate", text: "That link is already on the board." };
   if (approval && !approval.used) { approvals[String(user.id)] = { ...approval, used: true, usedAt: dateNow() }; await saveGlobal(env, "postApprovals", approvals); }
   const instructionText = text.replace(IG_RE, "").trim().slice(0, 500);
@@ -246,6 +274,18 @@ async function showEngagement(env, chatId, user) {
 async function handleEngagementComment(env, chatId, user, text) {
   const state = await loadGlobal(env, "engageState:" + user.id, null);
   if (!state || !state.taskId) return null;
+  IG_RE.lastIndex = 0;
+  if (IG_RE.test(text)) {
+    // They sent a link instead of a comment: treat it as dropping their link.
+    IG_RE.lastIndex = 0;
+    await reply(env, chatId, "🔎 Checking your engagement… one moment.");
+    const result = await submitLink(env, user, text);
+    await reply(env, chatId, result.text);
+    if (result.status === "owed") return showEngagement(env, chatId, user);
+    if (result.status === "added") await saveGlobal(env, "engageState:" + user.id, null);
+    return true;
+  }
+  IG_RE.lastIndex = 0;
   const data = await load(env, env.LINK_CHAT_ID);
   const task = (data.tasks || []).find(t => t.id === state.taskId);
   if (!task || !isLiveTask(task, Date.now())) return showEngagement(env, chatId, user);
@@ -285,7 +325,9 @@ export default {
         const now = controller.scheduledTime ? new Date(controller.scheduledTime) : new Date();
         await processDailyCheck(env, now, { dryRun: false });
       })());
-    } else if (cron === "0 * * * *" || cron === "*/5 * * * *" || cron === "30 19 * * *") {
+    } else if (cron === "*/5 * * * *") {
+      ctx.waitUntil(cleanupNotices(env));
+    } else if (cron === "0 * * * *" || cron === "30 19 * * *") {
       // Legacy schedules from the old setup. Deliberately do nothing: the only engagement check is the daily 21:00 Georgia run.
       console.log("Ignoring legacy cron", cron);
     } else if (cron === "0 20 * * SAT") {
@@ -539,10 +581,10 @@ async function processDailyCheck(env, now = new Date(), { dryRun = false } = {})
     for (const item of newlyIssued) {
       const count = monthlyWarnings(warnings, item.member.userId, monthKey(now)).length;
       await sendPrivate(env, item.member.userId,
-        "⚠️ Star Links warning " + count + "/5\n\nYou did not engage with Task #" + item.task.id + " (" + item.task.url + ") within 24 hours. You can still catch up: tap the ✅ I engaged button under the post, or send /posts to see your open posts.\n\nThe link stays open for catch-up until " + formatGeorgian(new Date(new Date(item.task.at).getTime() + CLOSE_AFTER_MS).toISOString()) + ", but this warning stays recorded. If this is a mistake, contact an admin.");
-      if (count >= 5) {
+        "⚠️ Star Links warning " + count + "/" + MAX_WARNINGS + "\n\nYou did not engage with Task #" + item.task.id + " (" + item.task.url + ") within 24 hours. You can still catch up: tap the ✅ I engaged button under the post, or send /posts to see your open posts.\n\nThe link stays open for catch-up until " + formatGeorgian(new Date(new Date(item.task.at).getTime() + CLOSE_AFTER_MS).toISOString()) + ", but this warning stays recorded. If this is a mistake, contact an admin.");
+      if (count >= MAX_WARNINGS) {
         const limits = await loadGlobal(env, "limits", {});
-        limits[String(item.member.userId)] = { untilMonth: monthKey(now), reason: "Reached 5 warnings in one calendar month", at: now.toISOString() };
+        limits[String(item.member.userId)] = { untilMonth: monthKey(now), reason: "Reached " + MAX_WARNINGS + " warnings in one calendar month", at: now.toISOString() };
         await saveGlobal(env, "limits", limits);
       }
     }
@@ -557,7 +599,7 @@ async function processDailyCheck(env, now = new Date(), { dryRun = false } = {})
     const blocks = checked.map(({ task, knownCount, missing, issuedHere }) =>
       "• Task #" + task.id + " by " + (task.posterName || "member") + " — " + task.url + "\n  Dropped: " + formatGeorgian(task.at) +
       "\n  Did not engage (" + missing.length + " of " + knownCount + " known members): " + (missing.length ? missing.map(label).join(", ") : "everyone engaged ✅") +
-      (issuedHere.length ? "\n  Warnings " + (dryRun ? "that would be " : "") + "issued: " + issuedHere.map(x => label(x.member) + " " + x.count + "/5").join(", ") : ""));
+      (issuedHere.length ? "\n  Warnings " + (dryRun ? "that would be " : "") + "issued: " + issuedHere.map(x => label(x.member) + " " + x.count + "/" + MAX_WARNINGS + "").join(", ") : ""));
     report = header + "🧾 STAR LINKS — DAILY 21:00 CHECK (Georgia)\n\n" + blocks.join("\n\n") +
       (closed.length ? "\n\nClosed after 48 hours: " + closed.map(t => "#" + t.id).join(", ") : "") +
       "\n\nEngagement is self-reported. Instagram does not let the bot see likes or saves, so admins can spot-check any member.";
@@ -588,8 +630,9 @@ async function sendWeeklyEvidenceReport(env, scheduledTime = new Date()) {
   const evidence = await loadGlobal(env, "evidence", []);
   const windowEvidence = evidence.filter(e => String(e.chatId) === String(env.SAVES_CHAT_ID) && georgianDateKey(new Date(e.at)) === sundayKey);
   const roster = await load(env, env.LINK_CHAT_ID || env.SAVES_CHAT_ID);
+  const validEvidence = windowEvidence.filter(e => /recording|video/i.test(e.type || ""));
   const byMember = new Map();
-  for (const item of windowEvidence) {
+  for (const item of validEvidence) {
     const key = String(item.userId);
     const current = byMember.get(key) || { name: item.name || key, count: 0, types: new Set() };
     current.count++;
@@ -600,7 +643,7 @@ async function sendWeeklyEvidenceReport(env, scheduledTime = new Date()) {
   const missing = observed.filter(p => !byMember.has(String(p.userId)));
   const submissions = [...byMember.entries()].sort((a,b) => b[1].count-a[1].count).map(([id, v]) => `• ${v.name} (ID ${id}): ${v.count} submission(s) — ${[...v.types].join(", ")}`);
   const missingText = missing.length ? missing.map(p => `• ${p.name} (ID ${p.userId})`).join("\n") : "Every known member sent their saved folder.";
-  const report = `📊 WEEKLY SAVES EVIDENCE REPORT\nEvidence window: Sunday 00:00–23:59 Georgia time (${sundayKey})\nReport generated: Monday 00:00 Georgia time\n\nSubmissions: ${windowEvidence.length}\nMembers who submitted: ${byMember.size}\nKnown Saves-chat participants without a submission: ${missing.length}\n\n📸 SUBMISSIONS\n${submissions.length ? submissions.join("\n") : "No evidence submissions were recorded during the window."}\n\n⚠️ NO SUBMISSION RECORDED\n${missingText}\n\nAdmin review required: this report only includes members the bot has observed in the Saves chat. Missing evidence is not an automatic warning, and the bot cannot independently verify Instagram likes/saves.`;
+  const report = `📊 WEEKLY SAVES EVIDENCE REPORT\nEvidence window: Sunday 00:00–23:59 Georgia time (${sundayKey})\nReport generated: Monday 00:00 Georgia time\n\nScreen recordings: ${validEvidence.length}\nMembers who submitted: ${byMember.size}\nKnown Saves-chat participants without a submission: ${missing.length}\n\n📸 SUBMISSIONS\n${submissions.length ? submissions.join("\n") : "No evidence submissions were recorded during the window."}\n\n⚠️ NO SUBMISSION RECORDED\n${missingText}\n\nOnly screen recordings count (photos and screenshots do not). Admin review required: this report only includes members the bot has observed in the Saves chat. Missing evidence is not an automatic warning, and the bot cannot independently verify Instagram likes/saves.`;
   await reply(env, env.WARNING_CHAT_ID, report);
 }
 async function handleUpdate(update, env) {
@@ -687,7 +730,22 @@ async function handleUpdate(update, env) {
   const chatId = chat.id;
   const text = msg.text || msg.caption || "";
 
-  // No bot chatter or command replies in community groups; use the private bot menu instead.
+  // In the Links chat, asking for the bot, the links, the admins or the rules gets one small click message (it removes itself).
+  if (["group", "supergroup"].includes(chat.type) && user && (!env.LINK_CHAT_ID || String(chat.id) === String(env.LINK_CHAT_ID))) {
+    const first = (text.trim().split(/\s+/)[0] || "").toLowerCase().replace(/@\w+$/, "");
+    const plain = text.trim().toLowerCase().replace(/[^a-z ]/g, "").replace(/\s+/g, " ").trim();
+    const ask = GROUP_ASKS[first] || (text.trim().length <= 20 ? WORD_ASKS[plain] : undefined);
+    if (ask) {
+      const cooldown = await loadGlobal(env, "askCooldown:" + user.id, 0);
+      if (Date.now() - cooldown > 60 * 1000) {
+        await saveGlobal(env, "askCooldown:" + user.id, Date.now());
+        await telegram(env, "deleteMessage", { chat_id: chat.id, message_id: msg.message_id });
+        await postClickNotice(env, chat.id, nameOf(user) + " " + ASK_TEXT[ask], ask);
+      }
+      return;
+    }
+  }
+  // No other bot chatter or command replies in community groups; use the private bot menu instead.
   if (["group", "supergroup"].includes(chat.type) && /^\//.test(text.trim())) return;
 
   // STAR LINKS AI ASSISTANT: private, admin-only, with short per-admin conversation history.
@@ -749,18 +807,20 @@ async function handleUpdate(update, env) {
     if (handled) return handled;
   }
   if (chat.type === "private" && user && /^\/go(?:@\w+)?\s*$/i.test(text.trim())) return showEngagement(env, chatId, user);
+  if (chat.type === "private" && user && (msg.video || (msg.document && /^video\//.test(msg.document.mime_type || "")))) {
+    if (!isSundayGeorgia(new Date())) return reply(env, chatId, "💾 The saved-folder check opens every Sunday at 00:00 Georgia time. Send your screen recording then.");
+    const media = msg.video || msg.document;
+    const evidence = await loadGlobal(env, "evidence", []);
+    evidence.push({ id: evidence.length ? Math.max(...evidence.map(e => e.id || 0)) + 1 : 1, userId: user.id, name: nameOf(user), chatId: env.SAVES_CHAT_ID || "private", type: "screen recording/video", fileId: media.file_id, caption: (msg.caption || "").slice(0, 300), messageId: msg.message_id, at: dateNow(), status: "pending_review" });
+    await saveGlobal(env, "evidence", evidence);
+    return reply(env, chatId, "💾 Saved-folder screen recording received for this week. Thank you!");
+  }
   if (chat.type === "private" && user && msg.photo && msg.photo.length) {
     const state = await loadGlobal(env, "proofState:" + user.id, null);
     if (!state || !state.taskId) {
-      // No proof pending: on Sunday (Georgia) a photo is the member's weekly saved-folder screenshot.
-      if (!isSundayGeorgia(new Date())) return reply(env, chatId, "💾 The saved-folder check opens every Sunday at 00:00 Georgia time. Send your screenshot then.");
-      const largestSave = msg.photo[msg.photo.length - 1];
-      const check = await analyseScreenshot(env, largestSave.file_id);
-      if (check.ok && check.is_instagram === false) return reply(env, chatId, "🤔 That doesn't look like an Instagram screenshot. Please send a screenshot of your saved folder inside the Instagram app.");
-      const evidence = await loadGlobal(env, "evidence", []);
-      evidence.push({ id: evidence.length ? Math.max(...evidence.map(e => e.id || 0)) + 1 : 1, userId: user.id, name: nameOf(user), chatId: env.SAVES_CHAT_ID || "private", type: "saved folder screenshot", fileId: largestSave.file_id, caption: (msg.caption || "").slice(0, 300), messageId: msg.message_id, at: dateNow(), status: "pending_review" });
-      await saveGlobal(env, "evidence", evidence);
-      return reply(env, chatId, "💾 Saved-folder screenshot received for this week. Thank you! You can send more if you like.");
+      // No proof pending: saved folders are shown with a screen recording, not a screenshot.
+      if (!isSundayGeorgia(new Date())) return reply(env, chatId, "💾 The saved-folder check opens every Sunday at 00:00 Georgia time. Send your screen recording then.");
+      return reply(env, chatId, "🎥 Please send a screen recording of your saved folder (scroll through it), not a screenshot.");
     }
     const dataChatId = env.LINK_CHAT_ID || chatId;
     const largest = msg.photo[msg.photo.length - 1];
@@ -798,9 +858,10 @@ async function handleUpdate(update, env) {
     }
     return reply(env, chatId, "🕵️ I couldn't fully confirm those automatically, so an admin will check them. You'll get a message here once it's reviewed.");
   }
-  const deepStart = chat.type === "private" ? text.match(/^\/start(?:@\w+)?(?:\s+(go|post|posts|members|admins|rules|warnings|chat|saves))?(?:\s|$)/i) : null;
+  const deepStart = chat.type === "private" ? text.match(/^\/start(?:@\w+)?(?:\s+(go|post|posts|members|admins|rules|warnings|chat|saves)(?:_(\w+))?)?(?:\s|$)/i) : null;
   if (deepStart && deepStart[1]) {
     const section = deepStart[1].toLowerCase();
+    if (deepStart[2]) await markNoticeClicked(env, deepStart[2]);
     if (section === "go" || section === "post") return showEngagement(env, chatId, user);
     if (false) {
       await saveGlobal(env, "postDraft:" + user.id, { state: "awaiting_link", at: dateNow() });
@@ -975,7 +1036,7 @@ async function handleUpdate(update, env) {
     const warnings = await loadGlobal(env, "warnings", []);
     const memberRows = monthlyWarnings(warnings, user.id);
     const admin = await isAdmin(env, chatId, user.id, user.username);
-    if (!admin) return reply(env, chatId, `⚠️ Your warnings this month: ${memberRows.length}/5.${memberRows.length >= 5 ? "\n‼️ Your posting limit is active until next month." : ""}`);
+    if (!admin) return reply(env, chatId, `⚠️ Your warnings this month: ${memberRows.length}/${MAX_WARNINGS}.${memberRows.length >= MAX_WARNINGS ? "\n‼️ Your posting limit is active until next month." : ""}`);
     const grouped = new Map();
     for (const w of warnings.filter(x => x.month === monthKey())) {
       const key = String(w.userId);
@@ -984,7 +1045,7 @@ async function handleUpdate(update, env) {
       grouped.set(key, current);
     }
     const rows = [...grouped.entries()].sort((a,b) => b[1].count-a[1].count).slice(0,50);
-    return reply(env, chatId, rows.length ? "‼️ Monthly warnings (" + monthKey() + ")\n\n" + rows.map(([id, v]) => `${v.name} (ID ${id}): ${v.count}/5${v.count >= 5 ? " — POSTING LIMIT ACTIVE" : ""}`).join("\n") : "No warnings this month 💗");
+    return reply(env, chatId, rows.length ? "‼️ Monthly warnings (" + monthKey() + ")\n\n" + rows.map(([id, v]) => `${v.name} (ID ${id}): ${v.count}/${MAX_WARNINGS}${v.count >= MAX_WARNINGS ? " — POSTING LIMIT ACTIVE" : ""}`).join("\n") : "No warnings this month 💗");
   }
   if (text.startsWith("/warn")) {
     if (!(await isAdmin(env, chatId, user.id, user.username))) return reply(env, chatId, "Only admins can issue warnings.");
@@ -1005,16 +1066,16 @@ async function handleUpdate(update, env) {
     const warning = { id: warnings.length ? Math.max(...warnings.map(w => w.id || 0)) + 1 : 1, userId: target.id, name: nameOf(target), adminId: user.id, adminName: nameOf(user), reason: reason.slice(0,500), month: monthKey(), at: dateNow(), count };
     warnings.push(warning);
     await saveGlobal(env, "warnings", warnings);
-    const limitActive = count >= 5;
-    await sendPrivate(env, target.id, `‼️ Star Links warning ${count}/5 for ${monthKey()}\nReason: ${warning.reason}${limitActive ? "\n\n⛔ Your posting limit is now active until the next calendar month. This is not a ban." : ""}`);
+    const limitActive = count >= MAX_WARNINGS;
+    await sendPrivate(env, target.id, `‼️ Star Links warning ${count}/${MAX_WARNINGS} for ${monthKey()}\nReason: ${warning.reason}${limitActive ? "\n\n⛔ Your posting limit is now active until the next calendar month. This is not a ban." : ""}`);
     if (limitActive) {
       const limits = await loadGlobal(env, "limits", {});
-      limits[String(target.id)] = { untilMonth: monthKey(), reason: "Reached 5 warnings in one calendar month", at: dateNow() };
+      limits[String(target.id)] = { untilMonth: monthKey(), reason: "Reached " + MAX_WARNINGS + " warnings in one calendar month", at: dateNow() };
       await saveGlobal(env, "limits", limits);
     }
-    const alert = `⚠️ STAR LINKS WARNING RECORDED\nMember: ${warning.name} (ID ${target.id})\nWarnings this month: ${count}/5\nReason: ${warning.reason}\nIssued by: ${warning.adminName}${limitActive ? "\nPOSTING LIMIT ACTIVE until next month (no ban)." : ""}`;
+    const alert = `⚠️ STAR LINKS WARNING RECORDED\nMember: ${warning.name} (ID ${target.id})\nWarnings this month: ${count}/" + MAX_WARNINGS + "\nReason: ${warning.reason}\nIssued by: ${warning.adminName}${limitActive ? "\nPOSTING LIMIT ACTIVE until next month (no ban)." : ""}`;
     if (env.WARNING_CHAT_ID) await reply(env, env.WARNING_CHAT_ID, alert);
-    return reply(env, chatId, `‼️ Warning ${count}/5 recorded for ${warning.name} (ID ${target.id}).${limitActive ? " Posting limit activated until next month; no ban applied." : ""}`);
+    return reply(env, chatId, `‼️ Warning ${count}/${MAX_WARNINGS} recorded for ${warning.name} (ID ${target.id}).${limitActive ? " Posting limit activated until next month; no ban applied." : ""}`);
   }
   if (text.startsWith("/reviewposts")) {
     if (!(await isAdmin(env, chatId, user.id, user.username))) return reply(env, chatId, "Only admins can review pending posts.");
@@ -1138,7 +1199,7 @@ async function handleUpdate(update, env) {
   if (savesChat(env, chatId) && (msg.photo || msg.video || msg.document || msg.animation || msg.video_note)) {
     const evidence = await loadGlobal(env, "evidence", []);
     const fileId = msg.photo ? msg.photo[msg.photo.length - 1].file_id : (msg.video || msg.document || msg.animation || msg.video_note || {}).file_id;
-    const type = msg.photo ? "screenshot/photo" : msg.video ? "screen recording/video" : msg.video_note ? "video note" : msg.animation ? "animation" : "document";
+    const type = msg.photo ? "screenshot/photo" : (msg.video || (msg.document && /^video\//.test(msg.document.mime_type || ""))) ? "screen recording/video" : msg.video_note ? "video note" : msg.animation ? "animation" : "document";
     evidence.push({ id: evidence.length ? Math.max(...evidence.map(e => e.id || 0)) + 1 : 1, userId: user.id, name: nameOf(user), chatId, type, fileId, caption: (msg.caption || "").slice(0,300), messageId: msg.message_id, at: dateNow(), status: "pending_review" });
     await saveGlobal(env, "evidence", evidence);
     return; // Evidence is stored silently; no public acknowledgement.
@@ -1188,7 +1249,7 @@ async function handleUpdate(update, env) {
     const adminDataChatId = chat.type === "private" && env.LINK_CHAT_ID ? env.LINK_CHAT_ID : chatId;
     const data = await load(env, adminDataChatId);
     if (text.startsWith("/admin")) return reply(env, chatId,
-      "🛠 Admin controls\n/report — daily task and completion summary\n/flags — latest 20 flags for manual review\n/tracked — privately view tracked posts\n/warnings — monthly warning summary\n/warn USER_ID | reason — issue a warning (or reply to a member's message with /warn reason)\n/approvepost USER_ID — approve one early post\n/evidence — list recent screenshot/screen-recording submissions\n/check TASK_ID — check who has not reported each action\n/dailycheck — preview the 21:00 check (/dailycheck run to apply)\n\nAt 5 warnings in a calendar month, a posting limit is applied until next month and the member/admins are notified. No auto-ban. Links from members who still owe engagement are deleted automatically. Instagram likes/saves are not independently verified.");
+      "🛠 Admin controls\n/report — daily task and completion summary\n/flags — latest 20 flags for manual review\n/tracked — privately view tracked posts\n/warnings — monthly warning summary\n/warn USER_ID | reason — issue a warning (or reply to a member's message with /warn reason)\n/approvepost USER_ID — approve one early post\n/evidence — list recent screenshot/screen-recording submissions\n/check TASK_ID — check who has not reported each action\n/dailycheck — preview the 21:00 check (/dailycheck run to apply)\n\nAt 4 warnings in a calendar month, a posting limit is applied until next month and the member/admins are notified. No auto-ban. Links from members who still owe engagement are deleted automatically. Instagram likes/saves are not independently verified.");
     if (text.startsWith("/flags")) {
       const rows = data.flags.slice(-20).reverse();
       return reply(env, chatId, rows.length ? "🔎 Recent flags (manual review):\n\n" + rows.map(f => `Flag #${f.id} · ${f.name}\n${f.reason}\n${f.at}`).join("\n\n") + "\n\nNo automatic bans are applied." : "No flagged comments to review 💗");
@@ -1250,6 +1311,9 @@ async function handleUpdate(update, env) {
   if (chat.type === "private") {
     const draft = await loadGlobal(env, "postDraft:" + user.id, null);
     if (draft && draft.state === "awaiting_link" && !text.startsWith("/")) {
+      IG_RE.lastIndex = 0;
+      if (IG_RE.test(text)) { IG_RE.lastIndex = 0; await reply(env, chatId, "🔎 Checking your engagement… one moment."); }
+      IG_RE.lastIndex = 0;
       const result = await submitLink(env, user, text);
       if (result.status === "invalid") return reply(env, chatId, result.text);
       await saveGlobal(env, "postDraft:" + user.id, null);
@@ -1280,11 +1344,10 @@ async function handleUpdate(update, env) {
   if (result.status === "added") return; // The board shows it; no extra chatter.
   const botUsername = await loadGlobal(env, "botUsername", "");
   const dmText = result.status === "owed"
-    ? "⚠️ Your link was removed. Engage first, then drop yours.\n\nYou still have " + result.owed.length + " post(s) to engage with. Tap the button and I will show the ones you skipped."
+    ? "⚠️ Your link was removed. Engage first, then drop yours.\n\nYou skipped these post(s):\n" + result.owed.slice(0, 15).map((t, i) => (i + 1) + ") " + t.url).join("\n") + "\n\nTap the button and I will take you through them."
     : "⚠️ Your link was removed. " + result.text;
   const dm = await telegram(env, "sendMessage", { chat_id: user.id, text: dmText, disable_web_page_preview: true, ...(botUsername ? { reply_markup: { inline_keyboard: [[{ text: "👉 Open the bot", url: botLink(botUsername, "go") }]] } } : {}) });
   if (!dm.ok) {
-    const notice = await tgJson(env, "sendMessage", { chat_id: chatId, text: nameOf(user) + " your link wasn't added. Tap below to see why 👇", ...(botUsername ? { reply_markup: { inline_keyboard: [[{ text: "👉 Open the bot", url: botLink(botUsername, "go") }]] } } : {}) });
-    if (notice.ok && notice.result) { const notices = await loadGlobal(env, "notices", []); notices.push({ chatId, messageId: notice.result.message_id, at: dateNow() }); await saveGlobal(env, "notices", notices.slice(-50)); }
+    await postClickNotice(env, chatId, nameOf(user) + " your link wasn't added. Tap below to see why 👇", "go");
   }
 }

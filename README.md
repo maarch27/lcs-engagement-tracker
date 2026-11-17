@@ -41,7 +41,10 @@ The `cloudflare-worker.js` file is the webhook-based version intended for Cloudf
 - The Links chat holds one **board** message (edited in place, pinned) listing every open post, with a button **Engage & drop your link** that opens the bot.
 - In the bot, each member sees the posts they still owe one at a time: like it, write a comment of at least 3 words (emojis only if the post says emoji only), send that comment to the bot. A different comment is needed for each post. When nothing is left, the bot asks for their own link, checks it and adds it to the board.
 - Links dropped straight into the Links chat vanish. If the member is eligible the link is added to the board; otherwise they get a private warning with a button to the bot that shows the posts they skipped. If the bot cannot message them, a short notice appears and is cleaned up automatically.
-- Links are open Monday to Saturday (Georgia time). Sunday is Saves day: members send the bot a screenshot of their saved folder; on Monday 00:00 Georgia the admin desk gets the list of who sent it and who did not.
+- When someone writes `bot`, `links`, `admins`, `rules` or `/start`, `/admins`, `/rules` in the Links chat, their message is removed and the bot posts one small message with a button that opens the bot. That message deletes itself 10 minutes after it was posted, or 10 minutes after the button was clicked. It needs the `*/5 * * * *` schedule (already in `wrangler.jsonc`; the free plan allows 5 schedules per account).
+- While the bot checks a link it says so, then either adds the post or privately lists the exact posts the member skipped.
+- Links are open Monday to Saturday (Georgia time). Sunday is Saves day: members send a **screen recording** of their saved folder in Star Saves or to the bot (screenshots do not count). On Monday 00:00 Georgia the admin desk gets the list of who sent one and who did not.
+- Warnings: 4 in a calendar month (`MAX_WARNINGS` in the code) means a posting limit until next month. It is not a ban.
 - The daily 21:00 Georgia check lists who did not engage (admin desk and Saves chat) and warns them privately.
 - Instagram does not let any bot see likes, comments or saves, so all of this relies on members' own reports. Admins can spot-check.
 
