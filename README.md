@@ -36,6 +36,14 @@ The `cloudflare-worker.js` file is the webhook-based version intended for Cloudf
    Remove the old hourly (`0 * * * *`) and `30 19 * * *` schedules. They are ignored now.
 8. Set the Worker variables `LINK_CHAT_ID` (Links chat), `WARNING_CHAT_ID` (admin desk) and `SAVES_CHAT_ID`.
 
+### Screenshot proof (default on)
+
+- `/done TASK_ID | comment` makes the bot ask for 2 screenshots in the private chat: the post with the red heart and filled save icon, and the member's comment. The bot reads them with Cloudflare Workers AI (Llama 4 Scout), checks the comment matches what was reported and, if the member registered `/profile`, that the username matches. If it is sure, the task counts as complete. If not, the screenshots go to the admin desk: `/proofs`, `/proofok ID`, `/proofno ID | reason`.
+- Needs the Workers AI binding named `AI` (Worker → Settings → Bindings). Without it every proof goes to admin review.
+- The same screenshot file cannot be reused. Set `REQUIRE_PROOF` to `0` to go back to plain self-reports (`/confirm`).
+- Members can submit their own link privately (menu → Post). The bot posts it in the Links chat itself once every earlier post is verified. Links dropped directly in the group are deleted if the member still owes engagement.
+- AI screenshot checks are not foolproof and have not been tested on real Instagram screenshots yet. Try it on a test bot first.
+
 ### Important limitations
 
 - This Worker uses Cloudflare KV to store task data. KV is suitable for a small community prototype, but writes are not transactional and simultaneous updates can race.
