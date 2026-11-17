@@ -8,7 +8,10 @@ LCS Engagement Tracker helps manage our creator engagement community by tracking
 - Instagram links posted in the group are recorded as tasks for members.
 - Admins can use `/admin`, `/report`, and `/flags`.
 - `/flags` shows potentially weak/generic completion comments for manual review. Flags are not proof of a violation.
-- The bot does not automatically ban members or delete posts.
+- The bot never bans anyone. It does delete a link dropped by a member who still owes engagement on other members' posts ("engage first, then drop"), and tells them privately why. Admins are exempt. The grace period is 2 hours after a post is dropped (set `ENGAGE_GRACE_HOURS` to change it).
+- Every day at 21:00 Georgia time the bot checks every link older than 24 hours, warns members who did not engage (privately), and posts the list to the Saves chat (or `DAILY_REPORT_CHAT_ID` if set). Links stay open for catch-up for 48 hours, then close.
+- `/dailycheck` (private chat, admins) previews who would be warned. `/dailycheck run` applies it immediately.
+- The bot must be a **group admin with the Delete messages permission** in the Links chat, otherwise it cannot remove links or see join events.
 - `/done TASK_ID | comment` records a self-report. The bot cannot independently verify Instagram likes or saves.
 
 ## Free Cloudflare Workers webhook version
@@ -26,11 +29,12 @@ The `cloudflare-worker.js` file is the webhook-based version intended for Cloudf
 4. Copy the deployed Worker URL. Open `<WORKER_URL>/setup?key=<SETUP_KEY>` once, replacing the placeholders locally. The response should show Telegram's `"ok": true`. Do not share the setup URL. Then remove the `SETUP_KEY` secret from Worker settings so the setup route can no longer be used.
 5. Add the bot to your Telegram group. To read ordinary group messages and Instagram links, open @BotFather, use `/setprivacy`, select the bot, choose **Disable**, and remove/re-add the bot to the group if needed. Grant the bot the group access it needs.
 6. Test `/start`, `/admin`, `/tasks`, and `/report` in the group.
-7. In the Worker **Settings → Triggers → Cron Triggers**, configure all three schedules below. Cloudflare cron expressions run in UTC:
-   - `0 * * * *` — hourly task reminders (12-hour, 4-hour, 1-hour, and overdue reminders) and the Sunday midday Saves reminder.
-   - `0 20 * * SAT` — opens Star Saves at Sunday 00:00 Georgia time and posts the opening instructions.
-   - `0 20 * * SUN` — closes Star Saves at Monday 00:00 Georgia time and sends the weekly evidence report to the Warnings chat.
-   These reminders do not run until the cron triggers are configured and the Worker version is deployed.
+7. Deploy with `wrangler deploy` (or paste the code in the dashboard). `wrangler.jsonc` sets the three schedules; if you manage them in the dashboard instead, use exactly these (Cloudflare cron runs in UTC):
+   - `0 17 * * *` — the daily engagement check at 21:00 Georgia time (UTC+4).
+   - `0 20 * * SAT` — opens Star Saves at Sunday 00:00 Georgia time.
+   - `0 20 * * SUN` — closes Star Saves at Monday 00:00 Georgia time and sends the weekly evidence report.
+   Remove the old hourly (`0 * * * *`) and `30 19 * * *` schedules. They are ignored now.
+8. Set the Worker variables `LINK_CHAT_ID` (Links chat), `WARNING_CHAT_ID` (admin desk) and `SAVES_CHAT_ID`.
 
 ### Important limitations
 

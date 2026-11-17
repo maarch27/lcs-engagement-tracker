@@ -2,18 +2,52 @@ const GENERIC = new Set(["nice", "nice post", "love it", "i like this product", 
 const TRUSTED_ADMIN_USERNAMES = new Set(["marriaammi", "lizal", "itsimplymartha", "drlamarya"]);
 const IG_RE = /https?:\/\/(?:www\.)?(?:instagram\.com|instagr\.am)\/\S+/ig;
 
+const HOUR_MS = 60 * 60 * 1000;
+const WARN_AFTER_MS = 24 * HOUR_MS; // members have 24 hours to engage; checked at the next 21:00 Georgia run
+const CLOSE_AFTER_MS = 48 * HOUR_MS; // links stay open for catch-up for 48 hours, then close
+
+const RULES_TEXT = "💗 STAR LINKS RULES\n\n1. Like, save and comment on every post dropped in the Links chat.\n2. Leave a meaningful, relevant comment (at least 4 words) unless the post says otherwise.\n3. You have 24 hours. Every day at 21:00 Georgia time the bot checks every link older than 24 hours and warns members who did not engage. Links stay open for catch-up for 48 hours.\n4. Report your engagement privately to the bot: /done TASK_ID | your comment, then /confirm TASK_ID after liking and saving.\n5. Engage first, then drop your own post. If you still owe engagement on other members' posts, your link is deleted and you get a private message.\n6. One Instagram link every 24 hours unless an admin approves an exception.\n7. 5 warnings in one calendar month means a posting limit until next month.\n\nNote: Instagram does not let the bot see likes or saves, so engagement is self-reported and admins can spot-check.";
+const WELCOME_TEXT = "👋 Welcome to Star Links!\n\nPress /start here in this chat to open your menu, and read the rules below. The bot stays quiet in the group: reminders, warnings and your open posts all come to you privately here.\n\n" + RULES_TEXT;
+
+function isCompleteReport(c) {
+  return !!(c && c.comment && c.comment.trim() && c.likesConfirmed && c.saveConfirmed);
+}
+function hasCompleted(data, task, userId) {
+  return (data.completions || []).some(c => Number(c.taskId) === Number(task.id) && String(c.userId) === String(userId) && isCompleteReport(c));
+}
+function isLiveTask(task, nowMs) {
+  // Counts for engagement: approved/active (or legacy) and inside the 48-hour window.
+  if (task.status && !["approved", "active"].includes(task.status)) return false;
+  const start = new Date(task.at).getTime();
+  return Number.isFinite(start) && nowMs < start + CLOSE_AFTER_MS;
+}
+function wasMemberWhenPosted(participants, userId, task) {
+  // Members first seen after a post was dropped do not owe engagement on it.
+  const p = (participants || []).find(x => String(x.userId) === String(userId));
+  if (p && p.joinedAt && new Date(p.joinedAt).getTime() > new Date(task.at).getTime()) return false;
+  return true;
+}
+function tasksOwedBy(data, userId, nowMs, minAgeMs) {
+  return (data.tasks || []).filter(t =>
+    isLiveTask(t, nowMs) &&
+    String(t.posterId) !== String(userId) &&
+    nowMs - new Date(t.at).getTime() >= minAgeMs &&
+    wasMemberWhenPosted(data.participants, userId, t) &&
+    !hasCompleted(data, t, userId));
+}
+
 export default {
   async scheduled(controller, env, ctx) {
     const cron = controller.cron || "";
-    if (cron === "0 * * * *" || cron === "*/5 * * * *" || cron === "30 19 * * *") {
+    if (cron === "0 17 * * *") {
+      // 17:00 UTC = 21:00 Georgia time (UTC+4, no daylight saving).
       ctx.waitUntil((async () => {
         const now = controller.scheduledTime ? new Date(controller.scheduledTime) : new Date();
-        await processExpiredTasks(env, now);
-        await sendEngagementReminders(env, now);
-        const local = tbilisiParts(now);
-        const weekday = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Tbilisi", weekday: "short" }).format(now);
-        // Intentionally no scheduled public-chat reminders: keep group chats quiet.
+        await processDailyCheck(env, now, { dryRun: false });
       })());
+    } else if (cron === "0 * * * *" || cron === "*/5 * * * *" || cron === "30 19 * * *") {
+      // Legacy schedules from the old setup. Deliberately do nothing: the only engagement check is the daily 21:00 Georgia run.
+      console.log("Ignoring legacy cron", cron);
     } else if (cron === "0 20 * * SAT") {
       ctx.waitUntil((async () => {
         await setSavesChatOpen(env, true);
@@ -192,103 +226,105 @@ async function setSavesChatOpen(env, open) {
 function georgianDateKey(date) {
   return new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Tbilisi", year: "numeric", month: "2-digit", day: "2-digit" }).format(date);
 }
-async function processExpiredTasks(env, now = new Date()) {
+async function processDailyCheck(env, now = new Date(), { dryRun = false } = {}) {
+  // Runs every day at 21:00 Georgia time. For every link older than 24 hours that has not been checked yet,
+  // list the known members who did not file a complete engagement report, warn them privately, and tell admins.
   if (!env.LINK_CHAT_ID || !env.LCS_DATA) {
-    console.error("Expiry review skipped: configure LINK_CHAT_ID and LCS_DATA.");
-    return;
+    console.error("Daily check skipped: configure LINK_CHAT_ID and LCS_DATA.");
+    return "Daily check skipped: LINK_CHAT_ID or LCS_DATA is not configured.";
   }
+  const nowMs = now.getTime();
   const data = await load(env, env.LINK_CHAT_ID);
   const participants = data.participants || [];
   const warnings = await loadGlobal(env, "warnings", []);
-  const changedTasks = [];
+  const checked = [];
   const newlyIssued = [];
-  let warningsChanged = false;
+  const closed = [];
 
   for (const task of data.tasks || []) {
-    if (!["approved", "active", undefined].includes(task.status) || !task.deadline) continue;
-    if (new Date(task.deadline).getTime() > now.getTime()) continue;
+    if (task.status && !["approved", "active"].includes(task.status)) continue;
+    const start = new Date(task.at).getTime();
+    if (!Number.isFinite(start)) continue;
 
-    const knownMembers = participants.filter(p => String(p.userId) !== String(task.posterId));
-    const missing = knownMembers.filter(p =>
-      !((data.completions || []).some(c =>
-        String(c.userId) === String(p.userId) &&
-        Number(c.taskId) === Number(task.id) &&
-        c.comment && c.comment.trim() &&
-        c.likesConfirmed && c.saveConfirmed
-      ))
-    );
-
-    for (const member of missing) {
-      const alreadyWarned = warnings.some(w =>
-        String(w.userId) === String(member.userId) &&
-        Number(w.taskId) === Number(task.id) &&
-        w.reasonCode === "missed_24h_cycle"
-      );
-      if (alreadyWarned) continue;
-      const count = monthlyWarnings(warnings, member.userId, monthKey(now)).length + 1;
-      const warning = {
-        id: warnings.length ? Math.max(...warnings.map(w => w.id || 0)) + 1 : 1,
-        userId: member.userId,
-        name: member.name || member.username || "Member",
-        adminId: 0,
-        adminName: "Star Links automatic 24-hour cycle review",
-        reason: "No complete comment + like/save self-report for expired Task #" + task.id + " before its 24-hour deadline.",
-        reasonCode: "missed_24h_cycle",
-        taskId: task.id,
-        month: monthKey(now),
-        at: now.toISOString(),
-        count
-      };
-      warnings.push(warning);
-      newlyIssued.push({ member, warning, task });
-      warningsChanged = true;
+    if (!task.warnedAt && nowMs >= start + WARN_AFTER_MS) {
+      const knownMembers = participants.filter(p => String(p.userId) !== String(task.posterId) && wasMemberWhenPosted(participants, p.userId, task));
+      const missing = knownMembers.filter(p => !hasCompleted(data, task, p.userId));
+      const issuedHere = [];
+      for (const member of missing) {
+        const alreadyWarned = warnings.some(w => String(w.userId) === String(member.userId) && Number(w.taskId) === Number(task.id) && w.reasonCode === "missed_24h_cycle");
+        if (alreadyWarned) continue;
+        const count = monthlyWarnings(warnings, member.userId, monthKey(now)).length + 1;
+        const warning = {
+          id: warnings.length ? Math.max(...warnings.map(w => w.id || 0)) + 1 : 1,
+          userId: member.userId,
+          name: member.name || member.username || "Member",
+          adminId: 0,
+          adminName: "Star Links daily 21:00 check",
+          reason: "Did not engage (comment + like + save report) with Task #" + task.id + " within 24 hours.",
+          reasonCode: "missed_24h_cycle",
+          taskId: task.id,
+          month: monthKey(now),
+          at: now.toISOString(),
+          count
+        };
+        if (!dryRun) warnings.push(warning);
+        issuedHere.push({ member, warning, count });
+        newlyIssued.push({ member, warning, task });
+      }
+      checked.push({ task, knownCount: knownMembers.length, missing, issuedHere });
+      if (!dryRun) {
+        task.warnedAt = now.toISOString();
+        task.expiryReview = { checkedAt: now.toISOString(), knownParticipants: knownMembers.length, missingReports: missing.length, note: "Instagram likes and saves are self-reported; the bot cannot independently verify those actions." };
+      }
     }
 
-    // Remove the expired public post from Saves; retain the task record for admin history.
-    if (env.SAVES_CHAT_ID && String(task.publishedChatId) === String(env.SAVES_CHAT_ID) && task.publishedMessageId) {
-      try { await telegram(env, "deleteMessage", { chat_id: task.publishedChatId, message_id: task.publishedMessageId }); }
-      catch (err) { console.error("Could not remove expired post message", task.id, err); }
-    }
-    task.status = "expired";
-    task.expiredAt = now.toISOString();
-    task.expiryReview = {
-      checkedAt: now.toISOString(),
-      knownParticipants: knownMembers.length,
-      missingReports: missing.length,
-      warningCount: newlyIssued.filter(x => Number(x.task.id) === Number(task.id)).length,
-      note: "Instagram likes and saves are self-reported; the bot cannot independently verify those actions."
-    };
-    changedTasks.push({ task, missingCount: missing.length });
-  }
-
-  if (changedTasks.length) await save(env, env.LINK_CHAT_ID, data);
-  if (warningsChanged) await saveGlobal(env, "warnings", warnings);
-
-  for (const item of newlyIssued) {
-    const count = monthlyWarnings(warnings, item.member.userId, monthKey(now)).length;
-    await sendPrivate(env, item.member.userId,
-      "⚠️ Star Links: 24-hour cycle warning " + count + "/5\n\nTask #" + item.task.id + " expired at " + formatGeorgian(item.task.deadline) +
-      ". Our records show that a complete comment and like/save confirmation was not submitted before the deadline.\n\nIf this is incorrect, please contact an admin. Instagram likes/saves are not independently verified by the bot.");
-    if (count >= 5) {
-      const limits = await loadGlobal(env, "limits", {});
-      limits[String(item.member.userId)] = { untilMonth: monthKey(now), reason: "Reached 5 warnings in one calendar month", at: now.toISOString() };
-      await saveGlobal(env, "limits", limits);
+    if (nowMs >= start + CLOSE_AFTER_MS) {
+      closed.push(task);
+      if (!dryRun) {
+        if (env.SAVES_CHAT_ID && String(task.publishedChatId) === String(env.SAVES_CHAT_ID) && task.publishedMessageId) {
+          try { await telegram(env, "deleteMessage", { chat_id: task.publishedChatId, message_id: task.publishedMessageId }); }
+          catch (err) { console.error("Could not remove closed post message", task.id, err); }
+        }
+        task.status = "expired";
+        task.expiredAt = now.toISOString();
+      }
     }
   }
 
-  if (changedTasks.length) {
-    const lines = changedTasks.map(({task, missingCount}) =>
-      "• Task #" + task.id + " — " + task.url + "\n  Expired: " + formatGeorgian(task.deadline) +
-      " · Missing complete reports: " + missingCount + " · Status: expired"
-    );
-    const warningLines = newlyIssued.map(({member, warning, task}) => "⚠️ " + (member.username ? "@" + member.username : (member.name || "Member")) + " — warning " + warning.count + "/5 for Task #" + task.id);
-    const report = "🧾 STAR LINKS — 24-HOUR CYCLE REVIEW\n\n" + lines.join("\n\n") +
-      (warningLines.length ? "\n\n⚠️ WARNINGS ISSUED\n" + warningLines.join("\n") : "\n\nNo new warnings issued in this review.") +
-      "\n\nExpired links have been removed from active Posts lists. Newer links remain active with their own deadlines. Instagram likes/saves are self-reported, not independently verified.";
-    // Keep the Links chat quiet. Put the daily 24-hour cycle summary in Saves, as requested.
-    if (env.SAVES_CHAT_ID) await reply(env, env.SAVES_CHAT_ID, report);
-    else if (env.WARNING_CHAT_ID) await reply(env, env.WARNING_CHAT_ID, report);
+  if (!dryRun) {
+    if (checked.length || closed.length) await save(env, env.LINK_CHAT_ID, data);
+    if (newlyIssued.length) await saveGlobal(env, "warnings", warnings);
+    for (const item of newlyIssued) {
+      const count = monthlyWarnings(warnings, item.member.userId, monthKey(now)).length;
+      await sendPrivate(env, item.member.userId,
+        "⚠️ Star Links warning " + count + "/5\n\nYou did not engage with Task #" + item.task.id + " (" + item.task.url + ") within 24 hours. A complete report needs a comment plus a like and save confirmation: /done " + item.task.id + " | your comment, then /confirm " + item.task.id + ".\n\nThe link stays open for catch-up until " + formatGeorgian(new Date(new Date(item.task.at).getTime() + CLOSE_AFTER_MS).toISOString()) + ", but this warning stays recorded. If this is a mistake, contact an admin.");
+      if (count >= 5) {
+        const limits = await loadGlobal(env, "limits", {});
+        limits[String(item.member.userId)] = { untilMonth: monthKey(now), reason: "Reached 5 warnings in one calendar month", at: now.toISOString() };
+        await saveGlobal(env, "limits", limits);
+      }
+    }
   }
+
+  const label = (m) => m.username ? "@" + m.username : (m.name || "Member");
+  const header = dryRun ? "🧪 PREVIEW (nothing sent, nobody warned)\n" : "";
+  let report;
+  if (!checked.length) {
+    report = header + "🧾 STAR LINKS — DAILY 21:00 CHECK (Georgia)\n\nNo links reached their 24-hour mark since the last check. Nobody was warned.";
+  } else {
+    const blocks = checked.map(({ task, knownCount, missing, issuedHere }) =>
+      "• Task #" + task.id + " by " + (task.posterName || "member") + " — " + task.url + "\n  Dropped: " + formatGeorgian(task.at) +
+      "\n  Did not engage (" + missing.length + " of " + knownCount + " known members): " + (missing.length ? missing.map(label).join(", ") : "everyone engaged ✅") +
+      (issuedHere.length ? "\n  Warnings " + (dryRun ? "that would be " : "") + "issued: " + issuedHere.map(x => label(x.member) + " " + x.count + "/5").join(", ") : ""));
+    report = header + "🧾 STAR LINKS — DAILY 21:00 CHECK (Georgia)\n\n" + blocks.join("\n\n") +
+      (closed.length ? "\n\nClosed after 48 hours: " + closed.map(t => "#" + t.id).join(", ") : "") +
+      "\n\nEngagement is self-reported. Instagram does not let the bot see likes or saves, so admins can spot-check any member.";
+  }
+  if (!dryRun && (checked.length || closed.length)) {
+    const target = env.DAILY_REPORT_CHAT_ID || env.SAVES_CHAT_ID || env.WARNING_CHAT_ID;
+    if (target) await reply(env, target, report);
+  }
+  return report;
 }
 
 async function sendEngagementReminders(env, now = new Date()) {
@@ -366,6 +402,19 @@ async function handleUpdate(update, env) {
       }
       console.log("Member left group; deactivated their active posts", { chatId: membership.chat.id, userId: user.id, changed });
     } else if (user && !wasMember && isMember) {
+      // Register the new member and send the welcome privately (never in the group chat).
+      if (!env.LINK_CHAT_ID || String(membership.chat.id) === String(env.LINK_CHAT_ID)) {
+        const rosterChatId = env.LINK_CHAT_ID || membership.chat.id;
+        const roster = await load(env, rosterChatId);
+        roster.participants = roster.participants || [];
+        const existing = roster.participants.find(p => String(p.userId) === String(user.id));
+        if (!existing) roster.participants.push({ userId: user.id, name: nameOf(user), username: user.username || "", seenAt: dateNow(), joinedAt: dateNow() });
+        else { existing.joinedAt = dateNow(); existing.seenAt = dateNow(); existing.name = nameOf(user); existing.username = user.username || ""; }
+        await save(env, rosterChatId, roster);
+        // Telegram only lets a bot message someone who has opened the bot. If this fails, stay silent in the group.
+        const dm = await telegram(env, "sendMessage", { chat_id: user.id, text: WELCOME_TEXT, disable_web_page_preview: true });
+        if (!dm.ok) console.log("Welcome DM not delivered (member has not started the bot)", user.id);
+      }
       // Rejoining is allowed. Record the return, but do not automatically reactivate old withdrawn links.
       const leftMembers = await loadGlobal(env, "leftMembers", []);
       let latest = null;
@@ -445,7 +494,7 @@ async function handleUpdate(update, env) {
     const roster = await load(env, chatId);
     roster.participants = roster.participants || [];
     if (!roster.participants.some(p => String(p.userId) === String(user.id))) {
-      roster.participants.push({ userId: user.id, name: nameOf(user), username: user.username || "", seenAt: dateNow() });
+      roster.participants.push({ userId: user.id, name: nameOf(user), username: user.username || "", seenAt: dateNow(), joinedAt: dateNow() });
       await save(env, chatId, roster);
     } else {
       roster.participants = roster.participants.map(p => String(p.userId) === String(user.id) ? { ...p, name: nameOf(user), username: user.username || "", seenAt: dateNow() } : p);
@@ -457,13 +506,13 @@ async function handleUpdate(update, env) {
     const section = deepStart[1].toLowerCase();
     if (section === "post") {
       await saveGlobal(env, "postDraft:" + user.id, { state: "awaiting_link", at: dateNow() });
-      return reply(env, chatId, "📸 SUBMIT YOUR INSTAGRAM POST\\n\\nSend your Instagram post or Reel link here privately. Add any special comment instructions after the link (optional).\\n\\nThe bot checks your 24-hour posting eligibility and queues your post for admin review. Review usually takes around 3–5 minutes, but approval is not automatic.");
+      return reply(env, chatId, "📸 SUBMIT YOUR INSTAGRAM POST\n\nSend your Instagram post or Reel link here privately. Add any special comment instructions after the link (optional).\n\nThe bot checks your 24-hour posting eligibility and queues your post for admin review. Review usually takes around 3–5 minutes, but approval is not automatic.");
     }
     if (section === "posts") {
       if (!env.LINK_CHAT_ID) return reply(env, chatId, "⚠️ The Posts menu is not connected yet. The bot admin needs to configure LINK_CHAT_ID in Cloudflare.");
       const data = await load(env, env.LINK_CHAT_ID);
       const nowMs = Date.now();
-      const ownOpen = data.tasks.filter(t => (!t.status || t.status === "approved" || t.status === "active") && (!t.deadline || Number.isFinite(new Date(t.deadline).getTime()) && new Date(t.deadline).getTime() > nowMs) && String(t.posterId) !== String(user.id) && !data.completions.some(c => c.taskId === t.id && String(c.userId) === String(user.id) && c.comment && c.comment.trim() && c.likesConfirmed && c.saveConfirmed)).slice(-30).reverse();
+      const ownOpen = data.tasks.filter(t => isLiveTask(t, nowMs) && String(t.posterId) !== String(user.id) && !hasCompleted(data, t, user.id)).slice(-30).reverse();
       const timeLeft = (deadline) => {
         if (!deadline) return "time not set";
         const diff = new Date(deadline).getTime() - nowMs;
@@ -479,7 +528,7 @@ async function handleUpdate(update, env) {
     }
     if (!env.LINK_CHAT_ID) return reply(env, chatId, "⚠️ This menu is not connected yet. The bot admin needs to configure LINK_CHAT_ID in Cloudflare.");
     const data = await load(env, env.LINK_CHAT_ID);
-    if (section === "rules") return reply(env, chatId, "💗 STAR LINKS RULES\n\n1. Like and save every assigned post.\n2. Leave a meaningful, relevant comment of at least 3 words unless the post says otherwise.\n3. Complete every assigned post; do not skip tasks.\n4. Submit your comment with /done TASK_ID | your comment, then use /confirm TASK_ID after liking and saving.\n5. Post only one Instagram link every 24 hours unless an admin approves an exception.\n6. Instagram actions are self-reported; the bot cannot independently verify them.");
+    if (section === "rules") return reply(env, chatId, RULES_TEXT);
     if (section === "admins") return reply(env, chatId, "🛡️ STAR LINKS ADMINS\n\n@marriaammi\n@lizal\n@itsimplymartha\n@drlamarya");
     if (section === "warnings") return reply(env, chatId, "🛡️ WARNINGS & REPORTS\n\nUse #WARNING in Star Saves to flag an issue for admin review. Use #IMBACK when returning. These tags do not automatically issue a formal warning. Admins review reports and handle formal warnings.");
     if (section === "chat") return reply(env, chatId, "💬 Star Links Chat — the casual conversation group. Keep normal chatting here; use Links for engagement posts and Saves for weekly evidence.\n\nOpen Chat: " + (env.CHAT_CHAT_URL || "https://t.me/+_IwypUTODNIzNDI6"));
@@ -508,7 +557,7 @@ async function handleUpdate(update, env) {
         ];
         return telegram(env, "sendMessage", {
           chat_id: chatId,
-          text: "🛠 STAR LINKS ADMIN PANEL\n\n/admin — reopen admin controls\n/report — daily task summary\n/tracked — latest tracked posts privately\n/check TASK_ID — task reports\n/warnings — monthly warning summary\n/warn USER_ID | reason — issue a warning\n/reviewposts — pending submissions\n/approve TASK_ID — publish an approved submission\n/reject TASK_ID | reason — reject a submission\n/evidence — review Saves submissions\n/flags — review flagged comments\n\nUse the menu below to navigate the community sections.\n\nGitHub repository: https://github.com/maarch27/lcs-engagement-tracker",
+          text: "🛠 STAR LINKS ADMIN PANEL\n\n/admin — reopen admin controls\n/report — daily task summary\n/tracked — latest tracked posts privately\n/check TASK_ID — task reports\n/dailycheck — preview who would be warned (/dailycheck run to apply)\n/warnings — monthly warning summary\n/warn USER_ID | reason — issue a warning\n/reviewposts — pending submissions\n/approve TASK_ID — publish an approved submission\n/reject TASK_ID | reason — reject a submission\n/evidence — review Saves submissions\n/flags — review flagged comments\n\nUse the menu below to navigate the community sections.\n\nGitHub repository: https://github.com/maarch27/lcs-engagement-tracker",
           disable_web_page_preview: true,
           reply_markup: { inline_keyboard: adminRows }
         });
@@ -547,10 +596,7 @@ async function handleUpdate(update, env) {
     }
     return reply(env, chatId, menuText + "\n\n⚠️ Menu buttons are not configured yet. Admin: deploy the latest Worker and run /setup?key=SETUP_KEY.");
   }
-  if (text.startsWith("/rules")) {
-    return reply(env, chatId,
-      "💗 Star Links engagement rules\n1. Like and save each assigned post.\n2. Leave a genuine, relevant comment following the post instructions.\n3. If no special instruction is given, leave a meaningful comment.\n4. Emoji-only comments are acceptable only when explicitly requested.\n5. Avoid generic comments.\n6. Report with /done TASK_ID | your comment, then /confirm TASK_ID after liking and saving.\n7. Each member may submit a new Instagram post once every 24 hours. An admin can approve an earlier post with /approvepost USER_ID.\n8. Evidence goes in the designated saves chat: screenshots or screen recordings.\n\nWarnings are counted by calendar month. At 5 warnings, the bot applies a posting limit until the next month and alerts admins. It does not ban members or delete messages. Completion and evidence require human review; likes/saves cannot be independently verified by the bot.");
-  }
+  if (text.startsWith("/rules")) return reply(env, chatId, RULES_TEXT);
   // Warning/evidence commands are backed by shared KV records so the saves chat and main group can share moderation history.
   if (text.startsWith("/confirm")) {
     const match = text.match(/^\/confirm(?:@\w+)?\s+(\d+)$/);
@@ -572,6 +618,12 @@ async function handleUpdate(update, env) {
     }
     await save(env, dataChatId, data);
     return reply(env, chatId, `💗 Like/save confirmation recorded for task #${taskId}. This is a self-report; the bot cannot verify Instagram actions directly.`);
+  }
+  if (text.startsWith("/dailycheck")) {
+    if (!(await isAdmin(env, env.LINK_CHAT_ID || chatId, user.id, user.username))) return reply(env, chatId, "Only admins can run the daily check.");
+    const run = /^\/dailycheck(?:@\w+)?\s+run\s*$/i.test(text.trim());
+    const report = await processDailyCheck(env, new Date(), { dryRun: !run });
+    return reply(env, chatId, report.slice(0, 3900) + (run ? "" : "\n\nThis was only a preview. Send /dailycheck run to warn people now."));
   }
   if (text.startsWith("/check")) {
     if (!(await isAdmin(env, chatId, user.id, user.username))) return reply(env, chatId, "Only admins can check a task.");
@@ -614,12 +666,12 @@ async function handleUpdate(update, env) {
     if (!(await isAdmin(env, chatId, user.id, user.username))) return reply(env, chatId, "Only admins can issue warnings.");
     let target = msg.reply_to_message && msg.reply_to_message.from;
     let reason = "";
-    const match = text.match(/^\/warn(?:@\\w+)?\\s+(\\d+)\\s*\\|\\s*(.+)$/s);
+    const match = text.match(/^\/warn(?:@\w+)?\s+(\d+)\s*\|\s*(.+)$/s);
     if (match) {
       target = { id: Number(match[1]), first_name: "Member" };
       reason = match[2].trim();
-    } else if (msg.reply_to_message && text.match(/^\/warn(?:@\\w+)?(?:\\s+(.+))?$/s)) {
-      reason = (text.match(/^\/warn(?:@\\w+)?(?:\\s+(.+))?$/s) || [,"No reason provided"])[1] || "No reason provided";
+    } else if (msg.reply_to_message && text.match(/^\/warn(?:@\w+)?(?:\s+(.+))?$/s)) {
+      reason = (text.match(/^\/warn(?:@\w+)?(?:\s+(.+))?$/s) || [,"No reason provided"])[1] || "No reason provided";
     } else {
       return reply(env, chatId, "Reply to a member's message with /warn reason, or use /warn USER_ID | reason.");
     }
@@ -703,7 +755,7 @@ async function handleUpdate(update, env) {
   }
   if (text.startsWith("/approvepost")) {
     if (!(await isAdmin(env, chatId, user.id, user.username))) return reply(env, chatId, "Only admins can approve early posts.");
-    const match = text.match(/^\/approvepost(?:@\\w+)?\\s+(\\d+)$/);
+    const match = text.match(/^\/approvepost(?:@\w+)?\s+(\d+)$/);
     if (!match) return reply(env, chatId, "Format: /approvepost USER_ID");
     const approvals = await loadGlobal(env, "postApprovals", {});
     approvals[String(match[1])] = { approvedBy: user.id, at: dateNow(), used: false };
@@ -790,7 +842,7 @@ async function handleUpdate(update, env) {
       if (index < 0) return reply(env, chatId, `I couldn't find task #${taskId}.`);
       const removed = data.tasks.splice(index, 1)[0];
       data.completions = data.completions.filter(c => c.taskId !== taskId);
-      await save(env, chatId, data);
+      await save(env, taskChatIdFor(chat, env), data);
       const dm = await telegram(env, "sendMessage", { chat_id: user.id, text: `🗑 Task #${taskId} has been removed from tracking.\nPost: ${removed.url}`, disable_web_page_preview: true });
       if (!dm.ok) return reply(env, chatId, "Task removed, but I couldn't DM you. Please start the bot privately with /start.");
       return reply(env, chatId, `✅ Task #${taskId} removed. Details sent to your bot chat.`);
@@ -812,7 +864,7 @@ async function handleUpdate(update, env) {
     const adminDataChatId = chat.type === "private" && env.LINK_CHAT_ID ? env.LINK_CHAT_ID : chatId;
     const data = await load(env, adminDataChatId);
     if (text.startsWith("/admin")) return reply(env, chatId,
-      "🛠 Admin controls\n/report — daily task and completion summary\n/flags — latest 20 flags for manual review\n/tracked — privately view tracked posts\n/warnings — monthly warning summary\n/warn USER_ID | reason — issue a warning (or reply to a member's message with /warn reason)\n/approvepost USER_ID — approve one early post\n/evidence — list recent screenshot/screen-recording submissions\n/check TASK_ID — check who has not reported each action\n\nAt 5 warnings in a calendar month, a posting limit is applied until next month and the member/admins are notified. No auto-ban or auto-delete. Instagram likes/saves are not independently verified.");
+      "🛠 Admin controls\n/report — daily task and completion summary\n/flags — latest 20 flags for manual review\n/tracked — privately view tracked posts\n/warnings — monthly warning summary\n/warn USER_ID | reason — issue a warning (or reply to a member's message with /warn reason)\n/approvepost USER_ID — approve one early post\n/evidence — list recent screenshot/screen-recording submissions\n/check TASK_ID — check who has not reported each action\n/dailycheck — preview the 21:00 check (/dailycheck run to apply)\n\nAt 5 warnings in a calendar month, a posting limit is applied until next month and the member/admins are notified. No auto-ban. Links from members who still owe engagement are deleted automatically. Instagram likes/saves are not independently verified.");
     if (text.startsWith("/flags")) {
       const rows = data.flags.slice(-20).reverse();
       return reply(env, chatId, rows.length ? "🔎 Recent flags (manual review):\n\n" + rows.map(f => `Flag #${f.id} · ${f.name}\n${f.reason}\n${f.at}`).join("\n\n") + "\n\nNo automatic bans are applied." : "No flagged comments to review 💗");
@@ -828,7 +880,7 @@ async function handleUpdate(update, env) {
     const dataChatId = taskChatIdFor(chat, env);
     const data = await load(env, dataChatId);
     const nowMs = Date.now();
-    const ownOpen = data.tasks.filter(t => (!t.status || t.status === "approved" || t.status === "active") && (!t.deadline || (Number.isFinite(new Date(t.deadline).getTime()) && new Date(t.deadline).getTime() > nowMs)) && String(t.posterId) !== String(user.id) && !data.completions.some(c => c.taskId === t.id && String(c.userId) === String(user.id) && c.comment && c.comment.trim() && c.likesConfirmed && c.saveConfirmed)).slice(-30).reverse();
+    const ownOpen = data.tasks.filter(t => isLiveTask(t, nowMs) && String(t.posterId) !== String(user.id) && !hasCompleted(data, t, user.id)).slice(-30).reverse();
     return reply(env, chatId, ownOpen.length ? "📋 Your unreported tasks (including overdue posts — please catch up on all of them):\n\n" + ownOpen.map(t => `#${t.id} · ${t.instruction} · posted by ${t.posterName}\n${t.deadline && Date.now() > new Date(t.deadline).getTime() ? "⚠️ OVERDUE — please complete this task" : "⏳ Deadline"}: ${t.deadline ? formatGeorgian(t.deadline) : "Check with an admin"}\n${t.url}`).join("\n\n") : "You have no open tasks recorded here 💗")
   }
   if (text.startsWith("/done")) {
@@ -853,7 +905,7 @@ async function handleUpdate(update, env) {
     const previous = data.completions.find(c => c.taskId === taskId && String(c.userId) === String(user.id));
     data.completions = data.completions.filter(c => !(c.taskId === taskId && String(c.userId) === String(user.id)));
     data.completions.push({ taskId, userId: user.id, name: nameOf(user), comment: comment.slice(0,500), likesConfirmed: !!(previous && previous.likesConfirmed), saveConfirmed: !!(previous && previous.saveConfirmed), at: dateNow(), confirmedAt: previous && previous.confirmedAt });
-    await save(env, chatId, data);
+    await save(env, dataChatId, data);
     return reply(env, chatId, `💗 Comment report recorded for task #${taskId}.\n\n⚠️ After liking and saving, send /confirm ${taskId} to record those actions too.\n\nThe bot cannot verify Instagram likes or saves directly, so these records are self-reports, not proof.`);
   }
   if (chat.type === "private" && text.startsWith("/profile")) {
@@ -925,16 +977,33 @@ async function handleUpdate(update, env) {
   const data = await load(env, chatId);
   const limits = await loadGlobal(env, "limits", {});
   const currentLimit = limits[String(user.id)];
+  const admin = await isAdmin(env, chatId, user.id, user.username);
+
+  // Delete the member's link from the group and explain privately. If they never opened the bot, post one short
+  // nudge in the group so the disappearing link is not a mystery.
+  const removeLink = async (privateText) => {
+    const del = await telegram(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
+    if (!del.ok) console.error("Could not delete link message. Make the bot a group admin with the Delete messages permission.");
+    const dm = await sendPrivate(env, user.id, privateText);
+    if (!dm.ok) await reply(env, chatId, nameOf(user) + " your link was removed. Open the bot and press Start to see why.");
+  };
+
   if (currentLimit && currentLimit.untilMonth === monthKey()) {
-    return; // No public bot replies in the Links chat.
+    return removeLink("⛔ Your link was removed. Your posting limit is active until next month because you reached 5 warnings this month. Contact an admin if you need help.");
   }
   const approvals = await loadGlobal(env, "postApprovals", {});
   const approval = approvals[String(user.id)];
   const lastPost = data.tasks.filter(t => String(t.posterId) === String(user.id) && t.status !== "rejected").sort((a,b) => new Date(b.at)-new Date(a.at))[0];
   const elapsed = lastPost ? Date.now() - new Date(lastPost.at).getTime() : Infinity;
   if (lastPost && elapsed < 24 * 60 * 60 * 1000 && !(approval && !approval.used)) {
-    const availableAt = new Date(new Date(lastPost.at).getTime() + 24 * 60 * 60 * 1000);
     return; // Keep rate-limit feedback out of the group; the private bot flow explains eligibility.
+  }
+  // Engage first, then drop: members who still owe engagement on other members' posts cannot post. Admins are exempt.
+  const graceMs = (Number(env.ENGAGE_GRACE_HOURS) >= 0 && env.ENGAGE_GRACE_HOURS !== undefined && env.ENGAGE_GRACE_HOURS !== "" ? Number(env.ENGAGE_GRACE_HOURS) : 2) * HOUR_MS;
+  const owed = admin ? [] : tasksOwedBy(data, user.id, Date.now(), graceMs);
+  if (owed.length) {
+    const lines = owed.slice(0, 10).map(t => "• Task #" + t.id + " — " + t.url + "\n  /done " + t.id + " | your comment, then /confirm " + t.id).join("\n");
+    return removeLink("🛑 Your link was removed from Links.\n\nYou need to engage first, then drop your post. You still owe engagement on " + owed.length + " post(s):\n\n" + lines + (owed.length > 10 ? "\n…and " + (owed.length - 10) + " more (see /posts)" : "") + "\n\nWhen you have commented, liked and saved them all, post your link again.");
   }
   if (approval && !approval.used) {
     approvals[String(user.id)] = { ...approval, used: true, usedAt: dateNow() };
@@ -945,26 +1014,13 @@ async function handleUpdate(update, env) {
   if (lower.includes("emoji only") || lower.includes("emoji-only")) instruction = "EMOJI_ONLY";
   else if (lower.includes("repost to x") || lower.includes("repost on x")) instruction = "ALL + REPOST TO X";
   else if (lower.includes("repost")) instruction = "ALL + REPOST";
-  const ids = [];
-  const canonicalLinks = [];
   for (const link of postLinks) {
     const clean = cleanInstagramUrl(link);
-    canonicalLinks.push(clean);
     const id = data.nextId++;
     const createdAt = dateNow();
-    const deadline = new Date(new Date(createdAt).getTime() + 24 * 60 * 60 * 1000).toISOString();
-    data.tasks.push({ id, chatId, messageId: msg.message_id, url: clean, instruction, posterId: user.id, posterName: nameOf(user), at: createdAt, cycle: georgianCycle(new Date(createdAt)), deadline, status: "pending_review" });
-    ids.push("#" + id);
+    const deadline = new Date(new Date(createdAt).getTime() + WARN_AFTER_MS).toISOString();
+    data.tasks.push({ id, chatId, messageId: msg.message_id, url: clean, instruction, posterId: user.id, posterName: nameOf(user), at: createdAt, cycle: georgianCycle(new Date(createdAt)), deadline, status: "active" });
   }
   await save(env, chatId, data);
-  const open = data.tasks.filter(t => t.posterId !== user.id && !data.completions.some(c => c.taskId === t.id && c.userId === user.id && c.comment && c.comment.trim() && c.likesConfirmed && c.saveConfirmed));
-  const latestTask = data.tasks.find(t => t.id === Number(ids[0].slice(1)));
-  const note = `🕵️ Your Instagram post has been received and queued for review.\n\n${canonicalLinks[0]}\nPosted by: ${displayUser(user)}\nTask ID: ${ids.join(", ")}\n\n⏳ Review estimate: 3–5 minutes. This is an estimate, not a guarantee; an admin may need to review it manually.\n\nIf approved, the bot will publish it in Star Links and notify you here. If it is rejected, the bot will send the reason privately. Until approval, it will not appear in members’ assigned Posts list.\n\nYou may submit another post after: ${formatGeorgian(latestTask.deadline)}\nThe bot validates the link format and records the submission; it cannot independently verify Instagram engagement or content availability.`;
-  // Keep the public Link Chat clean: review details are sent privately and to the admin desk.
-  if (env.WARNING_CHAT_ID) await reply(env, env.WARNING_CHAT_ID, "🕵️ NEW POST AWAITING REVIEW\nMember: " + displayUser(user) + " (ID " + user.id + ")\nTask: " + ids.join(", ") + "\n" + canonicalLinks.join("\n") + "\nReview with /reviewposts, then /approve TASK_ID or /reject TASK_ID | reason.");
-  const dm = await telegram(env, "sendMessage", { chat_id: user.id, text: note, disable_web_page_preview: true });
-  if (!dm.ok) {
-    console.error("Could not DM post sharer; they may need to start the bot first.", await dm.text());
-  }
-  // No public acknowledgement: keep the group quiet. The submitter receives details privately.
+  // Tracked silently: no public acknowledgement. Members see it in /posts in the private bot chat.
 }
