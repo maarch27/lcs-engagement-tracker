@@ -3,10 +3,11 @@ const TRUSTED_ADMIN_USERNAMES = new Set(["marriaammi", "lizal", "itsimplymartha"
 const IG_RE = /https?:\/\/(?:www\.)?(?:instagram\.com|instagr\.am)\/\S+/ig;
 
 const HOUR_MS = 60 * 60 * 1000;
+const MIN_COMMENT_WORDS = 3;
 const WARN_AFTER_MS = 24 * HOUR_MS; // members have 24 hours to engage; checked at the next 21:00 Georgia run
 const CLOSE_AFTER_MS = 48 * HOUR_MS; // links stay open for catch-up for 48 hours, then close
 
-const RULES_TEXT = "💗 STAR LINKS RULES\n\n1. Like, save and comment on every post dropped in the Links chat.\n2. Leave a meaningful, relevant comment (at least 4 words) unless the post says otherwise.\n3. You have 24 hours. Every day at 21:00 Georgia time the bot checks every link older than 24 hours and warns members who did not engage. Links stay open for catch-up for 48 hours.\n4. After you have liked, saved and commented, tap the ✅ I engaged button under the post. No typing, no screenshots. Admins may ask for proof if something looks off.\n5. Engage first, then drop your own post. If you still owe engagement on other members' posts, your link is deleted and you get a private message.\n6. One Instagram link every 24 hours unless an admin approves an exception.\n7. 5 warnings in one calendar month means a posting limit until next month.\n\nNote: Instagram does not let the bot see likes or saves, so the button is your honest word. Tapping without engaging counts as a violation.";
+const RULES_TEXT = "💗 STAR LINKS RULES\n\n1. Links are open Monday to Saturday (Georgia time). Sunday is Saves day; links reopen Monday 00:00.\n2. The Links chat shows one board of open posts. Tap its button to open the bot: it shows you each post to engage with.\n3. For each post: like it, write a comment of at least 3 words (emojis only if the post says so), and send that comment to the bot. Use a different comment for every post.\n4. When you have engaged with every post, send your own link to the bot. The bot checks it and adds it to the board. Links dropped straight into the group are removed.\n5. You have 24 hours. Every day at 21:00 Georgia time the bot checks and warns members who did not engage. Posts stay open for catch-up for 48 hours.\n6. Saves: every Sunday (00:00 to 24:00 Georgia time) send the bot a screenshot of your saved folder.\n7. One link per 24 hours. 5 warnings in a calendar month means a posting limit until next month.\n\nNote: Instagram does not let the bot see likes, comments or saves, so these are your honest reports. Admins may spot-check.";
 const WELCOME_TEXT = "👋 Welcome to Star Links!\n\nPress /start here in this chat to open your menu, and read the rules below. The bot stays quiet in the group: reminders, warnings and your open posts all come to you privately here.\n\n" + RULES_TEXT;
 
 let PROOF_REQUIRED = false; // set per request from env.REQUIRE_PROOF ("1" = members must send screenshot proof; default is one-tap reports)
@@ -150,6 +151,128 @@ async function handleCallback(cb, env) {
   data.completions.push({ taskId, userId: user.id, name: nameOf(user), comment: "", likesConfirmed: true, saveConfirmed: true, tapped: true, at: dateNow(), confirmedAt: dateNow() });
   await save(env, dataChatId, data);
   return answer("✅ Recorded. Thank you!");
+}
+
+function isSundayGeorgia(date = new Date()) {
+  return new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Tbilisi", weekday: "short" }).format(date) === "Sun";
+}
+function botLink(botUsername, start) { return botUsername ? "https://t.me/" + botUsername + (start ? "?start=" + start : "") : ""; }
+async function cleanupNotices(env, force = false) {
+  const notices = await loadGlobal(env, "notices", []);
+  if (!notices.length) return;
+  const keep = [];
+  for (const n of notices) {
+    if (force || Date.now() - new Date(n.at).getTime() > 2 * 60 * 1000) await telegram(env, "deleteMessage", { chat_id: n.chatId, message_id: n.messageId });
+    else keep.push(n);
+  }
+  await saveGlobal(env, "notices", keep);
+}
+async function refreshBoard(env) {
+  // One tidy board message in the Links chat listing every open post. It is edited in place, never re-posted per link.
+  if (!env.LINK_CHAT_ID || !env.LCS_DATA) return;
+  const data = await load(env, env.LINK_CHAT_ID);
+  const live = (data.tasks || []).filter(t => isLiveTask(t, Date.now())).slice(-30);
+  const botUsername = await loadGlobal(env, "botUsername", "");
+  const lines = live.map((t, i) => (i + 1) + ") " + t.url + "\n     shared by " + t.posterName);
+  const text = ("📋 STAR LINKS — ENGAGE FIRST, THEN DROP YOURS\n\n" + (lines.length ? lines.join("\n") : "No open posts right now.") +
+    "\n\n👇 Tap the button: the bot shows you each post. Like it, comment (3+ words) and report it, then drop your own link there. Links are open Monday to Saturday (Georgia time).").slice(0, 3900);
+  const keyboard = botUsername ? { inline_keyboard: [[{ text: "👉 Engage & drop your link", url: botLink(botUsername, "go") }]] } : undefined;
+  const board = await loadGlobal(env, "board", null);
+  if (board && board.messageId) {
+    const edited = await tgJson(env, "editMessageText", { chat_id: env.LINK_CHAT_ID, message_id: board.messageId, text, disable_web_page_preview: true, reply_markup: keyboard });
+    if (edited.ok || /not modified/i.test(edited.description || "")) { await cleanupNotices(env); return; }
+  }
+  const sent = await tgJson(env, "sendMessage", { chat_id: env.LINK_CHAT_ID, text, disable_web_page_preview: true, reply_markup: keyboard });
+  if (sent.ok && sent.result) {
+    if (board && board.messageId) await telegram(env, "deleteMessage", { chat_id: env.LINK_CHAT_ID, message_id: board.messageId });
+    await saveGlobal(env, "board", { chatId: env.LINK_CHAT_ID, messageId: sent.result.message_id });
+    await telegram(env, "pinChatMessage", { chat_id: env.LINK_CHAT_ID, message_id: sent.result.message_id, disable_notification: true });
+  }
+  await cleanupNotices(env);
+}
+async function submitLink(env, user, text) {
+  // Shared by the bot's private "drop your link" page and by links dropped straight into the Links chat.
+  IG_RE.lastIndex = 0;
+  const found = (text.match(IG_RE) || []).map(cleanInstagramUrl);
+  IG_RE.lastIndex = 0;
+  const postLink = found.find(l => /^https:\/\/www\.instagram\.com\/(?:p|reel|tv)\/[^/]+\/$/i.test(l));
+  if (!postLink) return { status: "invalid", text: "I couldn't find a valid Instagram post or Reel link. Please send a direct link such as https://www.instagram.com/p/ABC123/ ." };
+  if (!env.LINK_CHAT_ID) return { status: "error", text: "⚠️ Posting is not connected yet. Ask an admin to configure LINK_CHAT_ID." };
+  if (isSundayGeorgia(new Date())) return { status: "closed", text: "🗓 Links are closed on Sundays (Saves day). You can drop your link from Monday 00:00 Georgia time. Today, send me a screenshot of your saved folder instead." };
+  const data = await load(env, env.LINK_CHAT_ID);
+  const limits = await loadGlobal(env, "limits", {});
+  if (limits[String(user.id)] && limits[String(user.id)].untilMonth === monthKey()) return { status: "limit", text: "⛔ Your posting limit is active because you reached 5 warnings this month. Contact an admin if you need help." };
+  const approvals = await loadGlobal(env, "postApprovals", {});
+  const approval = approvals[String(user.id)];
+  const lastPost = (data.tasks || []).filter(t => String(t.posterId) === String(user.id) && t.status !== "rejected").sort((x, y) => new Date(y.at) - new Date(x.at))[0];
+  if (lastPost && Date.now() - new Date(lastPost.at).getTime() < 24 * HOUR_MS && !(approval && !approval.used)) {
+    return { status: "rate", text: "⏳ You can drop another link after " + formatGeorgian(new Date(new Date(lastPost.at).getTime() + 24 * HOUR_MS).toISOString()) + ". Contact an admin if you need an exception." };
+  }
+  const graceMs = (Number(env.ENGAGE_GRACE_HOURS) >= 0 && env.ENGAGE_GRACE_HOURS !== undefined && env.ENGAGE_GRACE_HOURS !== "" ? Number(env.ENGAGE_GRACE_HOURS) : 0) * HOUR_MS;
+  const isAdm = await isAdmin(env, env.LINK_CHAT_ID, user.id, user.username);
+  const owed = isAdm ? [] : tasksOwedBy(data, user.id, Date.now(), graceMs);
+  if (owed.length) return { status: "owed", owed, text: "🛑 Not yet. Engage first, then drop your link. You still have " + owed.length + " post(s) to engage with. Send /go and I will show them one by one." };
+  if ((data.tasks || []).some(t => t.url === postLink && isLiveTask(t, Date.now()))) return { status: "duplicate", text: "That link is already on the board." };
+  if (approval && !approval.used) { approvals[String(user.id)] = { ...approval, used: true, usedAt: dateNow() }; await saveGlobal(env, "postApprovals", approvals); }
+  const instructionText = text.replace(IG_RE, "").trim().slice(0, 500);
+  IG_RE.lastIndex = 0;
+  let instruction = "ALL";
+  if (/emoji[- ]only/i.test(instructionText)) instruction = "EMOJI_ONLY";
+  else if (/repost.*\bx\b/i.test(instructionText)) instruction = "ALL + REPOST TO X";
+  else if (/repost/i.test(instructionText)) instruction = "ALL + REPOST";
+  const id = data.nextId++;
+  const createdAt = dateNow();
+  const task = { id, chatId: env.LINK_CHAT_ID, messageId: null, url: postLink, instruction, instructionText, posterId: user.id, posterName: displayUser(user), at: createdAt, cycle: georgianCycle(new Date(createdAt)), deadline: new Date(Date.now() + WARN_AFTER_MS).toISOString(), status: "active" };
+  data.tasks.push(task);
+  await save(env, env.LINK_CHAT_ID, data);
+  await refreshBoard(env);
+  return { status: "added", task, text: "✅ Your post is on the board as Task #" + id + ".\n\n📸 " + postLink + "\n\nMembers have 24 hours to engage. You can drop another link after " + formatGeorgian(task.deadline) + "." };
+}
+async function showEngagement(env, chatId, user) {
+  if (!env.LINK_CHAT_ID) return reply(env, chatId, "⚠️ The engagement list is not connected yet. Ask an admin to configure LINK_CHAT_ID.");
+  const data = await load(env, env.LINK_CHAT_ID);
+  const owed = tasksOwedBy(data, user.id, Date.now(), 0).sort((a, b) => new Date(a.at) - new Date(b.at));
+  if (!owed.length) {
+    await saveGlobal(env, "engageState:" + user.id, null);
+    if (isSundayGeorgia(new Date())) return reply(env, chatId, "🎉 You're all caught up! Links are closed today (Sunday). Please send me a screenshot of your saved folder now.");
+    await saveGlobal(env, "postDraft:" + user.id, { state: "awaiting_link", at: dateNow() });
+    return reply(env, chatId, "🎉 You're all caught up! Send me your Instagram post or Reel link now and I will add it to the board.");
+  }
+  const t = owed[0];
+  await saveGlobal(env, "engageState:" + user.id, { taskId: t.id, at: dateNow() });
+  return reply(env, chatId, "📋 " + owed.length + " post(s) left to engage with.\n\n🔗 " + t.url + "\nShared by " + t.posterName + (t.instructionText ? "\nInstructions: " + t.instructionText : "") +
+    "\n\n1) Open it and like it ❤️\n2) Write a comment of at least " + MIN_COMMENT_WORDS + " words" + (t.instruction === "EMOJI_ONLY" ? " (emojis are fine for this post)" : "") + "\n3) Send me the exact comment you wrote here.\n\n(Saves are done once a week, on Sunday.)");
+}
+async function handleEngagementComment(env, chatId, user, text) {
+  const state = await loadGlobal(env, "engageState:" + user.id, null);
+  if (!state || !state.taskId) return null;
+  const data = await load(env, env.LINK_CHAT_ID);
+  const task = (data.tasks || []).find(t => t.id === state.taskId);
+  if (!task || !isLiveTask(task, Date.now())) return showEngagement(env, chatId, user);
+  const raw = text.trim();
+  const emojiOk = task.instruction === "EMOJI_ONLY";
+  const tokens = raw.split(/\s+/).filter(w => /[\p{L}\p{N}]/u.test(w));
+  const normalized = raw.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, "").trim();
+  if (!emojiOk && tokens.length < MIN_COMMENT_WORDS) return reply(env, chatId, "✍️ Your comment needs at least " + MIN_COMMENT_WORDS + " words. Write a real comment on the post, then send it to me again.");
+  if (!raw) return reply(env, chatId, "✍️ Please send the comment you wrote.");
+  if (!emojiOk && GENERIC.has(normalized)) {
+    data.flags = data.flags || [];
+    data.flags.push({ id: data.flags.length + 1, chatId: env.LINK_CHAT_ID, userId: user.id, name: nameOf(user), reason: "Task #" + task.id + ": generic comment: " + raw.slice(0, 180), at: dateNow() });
+    await save(env, env.LINK_CHAT_ID, data);
+    return reply(env, chatId, "✍️ That comment is too generic. Please write something specific about the post (3+ words) and send it again.");
+  }
+  const dup = (data.completions || []).some(c => String(c.userId) === String(user.id) && Number(c.taskId) !== Number(task.id) && c.comment && c.comment.toLowerCase().replace(/[^\p{L}\p{N} ]/gu, "").trim() === normalized && normalized && Date.now() - new Date(c.at).getTime() < CLOSE_AFTER_MS);
+  if (dup) return reply(env, chatId, "✍️ Please use a different comment for each post. Write a new one for this post and send it.");
+  data.completions = (data.completions || []).filter(c => !(Number(c.taskId) === Number(task.id) && String(c.userId) === String(user.id)));
+  data.completions.push({ taskId: task.id, userId: user.id, name: nameOf(user), comment: raw.slice(0, 500), likesConfirmed: !PROOF_REQUIRED, saveConfirmed: !PROOF_REQUIRED, selfReported: true, at: dateNow(), confirmedAt: PROOF_REQUIRED ? undefined : dateNow() });
+  await save(env, env.LINK_CHAT_ID, data);
+  if (PROOF_REQUIRED) {
+    await saveGlobal(env, "engageState:" + user.id, null);
+    await saveGlobal(env, "proofState:" + user.id, { taskId: task.id, comment: raw.slice(0, 500), shots: [], at: dateNow() });
+    return reply(env, chatId, "💗 Comment recorded for task #" + task.id + ".\n\n" + PROOF_ASK);
+  }
+  await reply(env, chatId, "✅ Recorded for Task #" + task.id + ". Thank you!");
+  return showEngagement(env, chatId, user);
 }
 
 export default {
@@ -411,6 +534,7 @@ async function processDailyCheck(env, now = new Date(), { dryRun = false } = {})
 
   if (!dryRun) {
     if (checked.length || closed.length) await save(env, env.LINK_CHAT_ID, data);
+    if (closed.length) await refreshBoard(env);
     if (newlyIssued.length) await saveGlobal(env, "warnings", warnings);
     for (const item of newlyIssued) {
       const count = monthlyWarnings(warnings, item.member.userId, monthKey(now)).length;
@@ -463,7 +587,7 @@ async function sendWeeklyEvidenceReport(env, scheduledTime = new Date()) {
   const sundayKey = georgianDateKey(previousDay);
   const evidence = await loadGlobal(env, "evidence", []);
   const windowEvidence = evidence.filter(e => String(e.chatId) === String(env.SAVES_CHAT_ID) && georgianDateKey(new Date(e.at)) === sundayKey);
-  const roster = await load(env, env.SAVES_CHAT_ID);
+  const roster = await load(env, env.LINK_CHAT_ID || env.SAVES_CHAT_ID);
   const byMember = new Map();
   for (const item of windowEvidence) {
     const key = String(item.userId);
@@ -472,10 +596,10 @@ async function sendWeeklyEvidenceReport(env, scheduledTime = new Date()) {
     current.types.add(item.type || "evidence");
     byMember.set(key, current);
   }
-  const observed = (roster.participants || []).filter(p => p.seenAt && georgianDateKey(new Date(p.seenAt)) === sundayKey);
+  const observed = roster.participants || [];
   const missing = observed.filter(p => !byMember.has(String(p.userId)));
   const submissions = [...byMember.entries()].sort((a,b) => b[1].count-a[1].count).map(([id, v]) => `• ${v.name} (ID ${id}): ${v.count} submission(s) — ${[...v.types].join(", ")}`);
-  const missingText = missing.length ? missing.map(p => `• ${p.name} (ID ${p.userId})`).join("\n") : "No known Saves-chat participants were missing submissions.";
+  const missingText = missing.length ? missing.map(p => `• ${p.name} (ID ${p.userId})`).join("\n") : "Every known member sent their saved folder.";
   const report = `📊 WEEKLY SAVES EVIDENCE REPORT\nEvidence window: Sunday 00:00–23:59 Georgia time (${sundayKey})\nReport generated: Monday 00:00 Georgia time\n\nSubmissions: ${windowEvidence.length}\nMembers who submitted: ${byMember.size}\nKnown Saves-chat participants without a submission: ${missing.length}\n\n📸 SUBMISSIONS\n${submissions.length ? submissions.join("\n") : "No evidence submissions were recorded during the window."}\n\n⚠️ NO SUBMISSION RECORDED\n${missingText}\n\nAdmin review required: this report only includes members the bot has observed in the Saves chat. Missing evidence is not an automatic warning, and the bot cannot independently verify Instagram likes/saves.`;
   await reply(env, env.WARNING_CHAT_ID, report);
 }
@@ -620,9 +744,24 @@ async function handleUpdate(update, env) {
       await save(env, chatId, roster);
     }
   }
+  if (chat.type === "private" && user && !text.startsWith("/") && !msg.photo) {
+    const handled = await handleEngagementComment(env, chatId, user, text);
+    if (handled) return handled;
+  }
+  if (chat.type === "private" && user && /^\/go(?:@\w+)?\s*$/i.test(text.trim())) return showEngagement(env, chatId, user);
   if (chat.type === "private" && user && msg.photo && msg.photo.length) {
     const state = await loadGlobal(env, "proofState:" + user.id, null);
-    if (!state || !state.taskId) return reply(env, chatId, "📸 To submit proof, first send /done TASK_ID | your comment, then send the screenshots.");
+    if (!state || !state.taskId) {
+      // No proof pending: on Sunday (Georgia) a photo is the member's weekly saved-folder screenshot.
+      if (!isSundayGeorgia(new Date())) return reply(env, chatId, "💾 The saved-folder check opens every Sunday at 00:00 Georgia time. Send your screenshot then.");
+      const largestSave = msg.photo[msg.photo.length - 1];
+      const check = await analyseScreenshot(env, largestSave.file_id);
+      if (check.ok && check.is_instagram === false) return reply(env, chatId, "🤔 That doesn't look like an Instagram screenshot. Please send a screenshot of your saved folder inside the Instagram app.");
+      const evidence = await loadGlobal(env, "evidence", []);
+      evidence.push({ id: evidence.length ? Math.max(...evidence.map(e => e.id || 0)) + 1 : 1, userId: user.id, name: nameOf(user), chatId: env.SAVES_CHAT_ID || "private", type: "saved folder screenshot", fileId: largestSave.file_id, caption: (msg.caption || "").slice(0, 300), messageId: msg.message_id, at: dateNow(), status: "pending_review" });
+      await saveGlobal(env, "evidence", evidence);
+      return reply(env, chatId, "💾 Saved-folder screenshot received for this week. Thank you! You can send more if you like.");
+    }
     const dataChatId = env.LINK_CHAT_ID || chatId;
     const largest = msg.photo[msg.photo.length - 1];
     const used = await loadGlobal(env, "usedProofImages", []);
@@ -659,10 +798,11 @@ async function handleUpdate(update, env) {
     }
     return reply(env, chatId, "🕵️ I couldn't fully confirm those automatically, so an admin will check them. You'll get a message here once it's reviewed.");
   }
-  const deepStart = chat.type === "private" ? text.match(/^\/start(?:@\w+)?(?:\s+(post|posts|members|admins|rules|warnings|chat|saves))?(?:\s|$)/i) : null;
+  const deepStart = chat.type === "private" ? text.match(/^\/start(?:@\w+)?(?:\s+(go|post|posts|members|admins|rules|warnings|chat|saves))?(?:\s|$)/i) : null;
   if (deepStart && deepStart[1]) {
     const section = deepStart[1].toLowerCase();
-    if (section === "post") {
+    if (section === "go" || section === "post") return showEngagement(env, chatId, user);
+    if (false) {
       await saveGlobal(env, "postDraft:" + user.id, { state: "awaiting_link", at: dateNow() });
       return reply(env, chatId, "📸 SUBMIT YOUR INSTAGRAM POST\n\nSend your Instagram post or Reel link here privately. Add any special comment instructions after the link (optional).\n\nIf you have engaged with every earlier post (screenshots verified), the bot posts your link in the Links chat straight away. Otherwise it tells you what is still outstanding.");
     }
@@ -1079,7 +1219,7 @@ async function handleUpdate(update, env) {
     const admin = await isAdmin(env, chatId, user.id, user.username);
     const normalized = comment.toLowerCase().replace(/[^a-z0-9 ]/g, "").trim();
     const wordCount = normalized.split(/\s+/).filter(Boolean).length;
-    const generic = GENERIC.has(normalized) || wordCount < 4;
+    const generic = GENERIC.has(normalized) || wordCount < MIN_COMMENT_WORDS;
     if (generic && task.instruction !== "EMOJI_ONLY" && !admin) {
       const flag = { id: data.flags.length + 1, chatId, userId: user.id, name: nameOf(user), reason: `Task #${taskId}: possibly short/generic comment: ${comment.slice(0,180)}`, at: dateNow() };
       data.flags.push(flag); await save(env, dataChatId, data);
@@ -1110,53 +1250,13 @@ async function handleUpdate(update, env) {
   if (chat.type === "private") {
     const draft = await loadGlobal(env, "postDraft:" + user.id, null);
     if (draft && draft.state === "awaiting_link" && !text.startsWith("/")) {
-      IG_RE.lastIndex = 0;
-      const found = (text.match(IG_RE) || []).map(cleanInstagramUrl);
-      const postLink = found.find(link => /^https:\/\/www\.instagram\.com\/(?:p|reel|tv)\/[^/]+\/$/i.test(link));
-      if (!postLink) return reply(env, chatId, "I couldn't find a valid Instagram post/Reel URL. Please send a direct link such as https://www.instagram.com/p/ABC123/ . You can put comment instructions on the next line.");
-      if (!env.LINK_CHAT_ID) return reply(env, chatId, "⚠️ Post submissions are not connected yet. Please ask an admin to configure LINK_CHAT_ID.");
-      const data = await load(env, env.LINK_CHAT_ID);
-      const limits = await loadGlobal(env, "limits", {});
-      if (limits[String(user.id)] && limits[String(user.id)].untilMonth === monthKey()) {
-        await saveGlobal(env, "postDraft:" + user.id, null);
-        return reply(env, chatId, "⛔ Your posting limit is active because you reached 5 warnings this month. Contact an admin if you need help.");
-      }
-      const approvals = await loadGlobal(env, "postApprovals", {});
-      const approval = approvals[String(user.id)];
-      const lastPost = (data.tasks || []).filter(t => String(t.posterId) === String(user.id) && t.status !== "rejected").sort((x,y) => new Date(y.at)-new Date(x.at))[0];
-      if (lastPost && Date.now() - new Date(lastPost.at).getTime() < 24*60*60*1000 && !(approval && !approval.used)) {
-        const availableAt = new Date(new Date(lastPost.at).getTime() + 24*60*60*1000);
-        await saveGlobal(env, "postDraft:" + user.id, null);
-        return reply(env, chatId, "⏳ You can submit another post after " + formatGeorgian(availableAt.toISOString()) + ". Contact an admin if you need an exception.");
-      }
-      // Engage first, then post: the bot only publishes the link once every earlier post has verified proof. Admins are exempt.
-      const isAdm = await isAdmin(env, env.LINK_CHAT_ID, user.id, user.username);
-      const owedNow = isAdm ? [] : tasksOwedBy(data, user.id, Date.now(), 0);
-      if (owedNow.length) {
-        await saveGlobal(env, "postDraft:" + user.id, null);
-        return reply(env, chatId, "🛑 Not yet. You still need to engage with " + owedNow.length + " post(s) before yours can go up:\n\n" + owedNow.slice(0, 10).map(t => "• Task #" + t.id + " — " + t.url + "\n  /done " + t.id + " | your comment, then send the screenshots").join("\n") + "\n\nOnce they're all verified, send your link again.");
-      }
-      if (approval && !approval.used) {
-        approvals[String(user.id)] = { ...approval, used: true, usedAt: dateNow() };
-        await saveGlobal(env, "postApprovals", approvals);
-      }
-      const instructionText = text.replace(postLink, "").trim().slice(0,500);
-      let instruction = "ALL";
-      if (/emoji[- ]only/i.test(instructionText)) instruction = "EMOJI_ONLY";
-      else if (/repost.*\bx\b/i.test(instructionText)) instruction = "ALL + REPOST TO X";
-      else if (/repost/i.test(instructionText)) instruction = "ALL + REPOST";
-      const id = data.nextId++;
-      const createdAt = dateNow();
-      const deadline = new Date(Date.now() + WARN_AFTER_MS).toISOString();
-      const task = { id, chatId: env.LINK_CHAT_ID, messageId: null, url: postLink, instruction, instructionText, posterId: user.id, posterName: displayUser(user), at: createdAt, cycle: georgianCycle(new Date(createdAt)), deadline, status: "active" };
-      const how = instructionText || (instruction === "EMOJI_ONLY" ? "Emoji-only comment" : "Like, save and leave a meaningful, relevant comment");
-      const published = await publishPostCard(env, env.LINK_CHAT_ID, task, how);
-      if (published.ok && published.result) { task.messageId = published.result.message_id; task.publishedChatId = env.LINK_CHAT_ID; task.publishedMessageId = published.result.message_id; }
-      data.tasks.push(task);
-      await save(env, env.LINK_CHAT_ID, data);
+      const result = await submitLink(env, user, text);
+      if (result.status === "invalid") return reply(env, chatId, result.text);
       await saveGlobal(env, "postDraft:" + user.id, null);
-      if (!published.ok) return reply(env, chatId, "⚠️ I saved your post as Task #" + id + " but couldn't post it in the Links chat. Make sure the bot is a member and admin there, then tell an admin.");
-      return reply(env, chatId, "✅ Your post is live in the Links chat as Task #" + id + ".\n\n📸 " + postLink + "\n\nMembers have 24 hours to engage. You can submit another post after: " + formatGeorgian(deadline));
+      if (result.status === "added") await saveGlobal(env, "engageState:" + user.id, null);
+      await reply(env, chatId, result.text);
+      if (result.status === "owed") return showEngagement(env, chatId, user);
+      return;
     }
   }
   if (chat.type === "private") {
@@ -1173,68 +1273,18 @@ async function handleUpdate(update, env) {
   if (!links || !user) return;
   const postLinks = links.map(cleanInstagramUrl).filter(link => /^https:\/\/www\.instagram\.com\/(?:p|reel|tv)\/[^/]+\/$/i.test(link));
   if (!postLinks.length) return; // Ignore unrelated/invalid group messages without bot replies.
-  const data = await load(env, chatId);
-  const limits = await loadGlobal(env, "limits", {});
-  const currentLimit = limits[String(user.id)];
-  const admin = await isAdmin(env, chatId, user.id, user.username);
-
-  // Delete the member's link from the group and explain privately. If they never opened the bot, post one short
-  // nudge in the group so the disappearing link is not a mystery.
-  const removeLink = async (privateText) => {
-    const del = await telegram(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
-    if (!del.ok) console.error("Could not delete link message. Make the bot a group admin with the Delete messages permission.");
-    const dm = await sendPrivate(env, user.id, privateText);
-    if (!dm.ok) await reply(env, chatId, nameOf(user) + " your link was removed. Open the bot and press Start to see why.");
-  };
-
-  if (currentLimit && currentLimit.untilMonth === monthKey()) {
-    return removeLink("⛔ Your link was removed. Your posting limit is active until next month because you reached 5 warnings this month. Contact an admin if you need help.");
+  // Links belong in the bot, not in the chat: the message disappears, the link is checked, and the member is told privately.
+  const del = await telegram(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
+  if (!del.ok) console.error("Could not delete link message. Make the bot a group admin with the Delete messages permission.");
+  const result = await submitLink(env, user, text);
+  if (result.status === "added") return; // The board shows it; no extra chatter.
+  const botUsername = await loadGlobal(env, "botUsername", "");
+  const dmText = result.status === "owed"
+    ? "⚠️ Your link was removed. Engage first, then drop yours.\n\nYou still have " + result.owed.length + " post(s) to engage with. Tap the button and I will show the ones you skipped."
+    : "⚠️ Your link was removed. " + result.text;
+  const dm = await telegram(env, "sendMessage", { chat_id: user.id, text: dmText, disable_web_page_preview: true, ...(botUsername ? { reply_markup: { inline_keyboard: [[{ text: "👉 Open the bot", url: botLink(botUsername, "go") }]] } } : {}) });
+  if (!dm.ok) {
+    const notice = await tgJson(env, "sendMessage", { chat_id: chatId, text: nameOf(user) + " your link wasn't added. Tap below to see why 👇", ...(botUsername ? { reply_markup: { inline_keyboard: [[{ text: "👉 Open the bot", url: botLink(botUsername, "go") }]] } } : {}) });
+    if (notice.ok && notice.result) { const notices = await loadGlobal(env, "notices", []); notices.push({ chatId, messageId: notice.result.message_id, at: dateNow() }); await saveGlobal(env, "notices", notices.slice(-50)); }
   }
-  const approvals = await loadGlobal(env, "postApprovals", {});
-  const approval = approvals[String(user.id)];
-  const lastPost = data.tasks.filter(t => String(t.posterId) === String(user.id) && t.status !== "rejected").sort((a,b) => new Date(b.at)-new Date(a.at))[0];
-  const elapsed = lastPost ? Date.now() - new Date(lastPost.at).getTime() : Infinity;
-  if (lastPost && elapsed < 24 * 60 * 60 * 1000 && !(approval && !approval.used)) {
-    return; // Keep rate-limit feedback out of the group; the private bot flow explains eligibility.
-  }
-  // Engage first, then drop: members who still owe engagement on other members' posts cannot post. Admins are exempt.
-  const graceMs = (Number(env.ENGAGE_GRACE_HOURS) >= 0 && env.ENGAGE_GRACE_HOURS !== undefined && env.ENGAGE_GRACE_HOURS !== "" ? Number(env.ENGAGE_GRACE_HOURS) : 0) * HOUR_MS;
-  const owed = admin ? [] : tasksOwedBy(data, user.id, Date.now(), graceMs);
-  if (owed.length) {
-    const lines = owed.slice(0, 10).map(t => "• Task #" + t.id + " — " + t.url + "\n  tap the I engaged button on the post card or use /posts").join("\n");
-    return removeLink("🛑 Your link was removed from Links.\n\nYou need to engage first, then drop your post. You still owe engagement on " + owed.length + " post(s):\n\n" + lines + (owed.length > 10 ? "\n…and " + (owed.length - 10) + " more (see /posts)" : "") + "\n\nWhen you have commented, liked and saved them all, post your link again.");
-  }
-  if (approval && !approval.used) {
-    approvals[String(user.id)] = { ...approval, used: true, usedAt: dateNow() };
-    await saveGlobal(env, "postApprovals", approvals);
-  }
-  let instruction = "ALL";
-  const lower = text.toLowerCase();
-  if (lower.includes("emoji only") || lower.includes("emoji-only")) instruction = "EMOJI_ONLY";
-  else if (lower.includes("repost to x") || lower.includes("repost on x")) instruction = "ALL + REPOST TO X";
-  else if (lower.includes("repost")) instruction = "ALL + REPOST";
-  const createdTasks = [];
-  for (const link of postLinks) {
-    const clean = cleanInstagramUrl(link);
-    const id = data.nextId++;
-    const createdAt = dateNow();
-    const deadline = new Date(new Date(createdAt).getTime() + WARN_AFTER_MS).toISOString();
-    const task = { id, chatId, messageId: msg.message_id, url: clean, instruction, posterId: user.id, posterName: nameOf(user), at: createdAt, cycle: georgianCycle(new Date(createdAt)), deadline, status: "active" };
-    data.tasks.push(task);
-    createdTasks.push(task);
-  }
-  // Tidy repost: replace the member's raw link with one bot card that has the "I engaged" button.
-  if (createdTasks.length === 1) {
-    const task = createdTasks[0];
-    const note = text.replace(IG_RE, "").trim().slice(0, 300);
-    IG_RE.lastIndex = 0;
-    const del = await telegram(env, "deleteMessage", { chat_id: chatId, message_id: msg.message_id });
-    if (del.ok) {
-      const how = note || (instruction === "EMOJI_ONLY" ? "Emoji-only comment" : "Like, save and leave a meaningful, relevant comment");
-      const pub = await publishPostCard(env, chatId, task, how);
-      if (pub.ok && pub.result) { task.messageId = pub.result.message_id; task.publishedChatId = chatId; task.publishedMessageId = pub.result.message_id; }
-    }
-  }
-  await save(env, chatId, data);
-  // Tracked silently: no public acknowledgement. Members see it in /posts in the private bot chat.
 }
