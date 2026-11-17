@@ -8,8 +8,8 @@ LCS Engagement Tracker helps manage our creator engagement community by tracking
 - Instagram links posted in the group are recorded as tasks for members.
 - Admins can use `/admin`, `/report`, and `/flags`.
 - `/flags` shows potentially weak/generic completion comments for manual review. Flags are not proof of a violation.
-- The bot never bans anyone. It does delete a link dropped by a member who still owes engagement on other members' posts ("engage first, then drop"), and tells them privately why. Admins are exempt. The grace period is 2 hours after a post is dropped (set `ENGAGE_GRACE_HOURS` to change it).
-- Every day at 21:00 Georgia time the bot checks every link older than 24 hours, warns members who did not engage (privately), and posts the list to the Saves chat (or `DAILY_REPORT_CHAT_ID` if set). Links stay open for catch-up for 48 hours, then close.
+- The bot never bans anyone. It does delete a link dropped by a member who still owes engagement on other members' posts ("engage first, then drop"), and tells them privately why. Admins are exempt. There is no grace period: a member must finish every open post (the full 48-hour session) before any link of theirs is accepted. Set `ENGAGE_GRACE_HOURS` to allow a short grace.
+- Every day at 21:00 Georgia time the bot checks every link older than 24 hours, warns members who did not engage (privately), and posts the list to the admin desk and the Saves chat (set `DAILY_REPORT_CHAT_ID`, comma separated, to choose where). Links stay open for catch-up for 48 hours, then close.
 - `/dailycheck` (private chat, admins) previews who would be warned. `/dailycheck run` applies it immediately.
 - The bot must be a **group admin with the Delete messages permission** in the Links chat, otherwise it cannot remove links or see join events.
 - `/done TASK_ID | comment` records a self-report. The bot cannot independently verify Instagram likes or saves.
@@ -36,11 +36,17 @@ The `cloudflare-worker.js` file is the webhook-based version intended for Cloudf
    Remove the old hourly (`0 * * * *`) and `30 19 * * *` schedules. They are ignored now.
 8. Set the Worker variables `LINK_CHAT_ID` (Links chat), `WARNING_CHAT_ID` (admin desk) and `SAVES_CHAT_ID`.
 
-### Screenshot proof (default on)
+### One-tap reports (default) and optional screenshot proof
+
+- Every post becomes a card with a **✅ I engaged** button. Members tap it after liking, saving and commenting. Nothing to type. A link dropped by an eligible member is replaced by this card. Make sure `callback_query` updates are on: run `/setup?key=SETUP_KEY` again after deploying.
+- Taps are the member's word; the bot cannot check Instagram. The daily 21:00 check lists everyone who did not tap.
+- Set `REQUIRE_PROOF` to `1` to demand screenshot proof instead (details below).
+
+### Screenshot proof (optional, `REQUIRE_PROOF=1`)
 
 - `/done TASK_ID | comment` makes the bot ask for 2 screenshots in the private chat: the post with the red heart and filled save icon, and the member's comment. The bot reads them with Cloudflare Workers AI (Llama 4 Scout), checks the comment matches what was reported and, if the member registered `/profile`, that the username matches. If it is sure, the task counts as complete. If not, the screenshots go to the admin desk: `/proofs`, `/proofok ID`, `/proofno ID | reason`.
 - Needs the Workers AI binding named `AI` (Worker → Settings → Bindings). Without it every proof goes to admin review.
-- The same screenshot file cannot be reused. Set `REQUIRE_PROOF` to `0` to go back to plain self-reports (`/confirm`).
+- The same screenshot file cannot be reused.
 - Members can submit their own link privately (menu → Post). The bot posts it in the Links chat itself once every earlier post is verified. Links dropped directly in the group are deleted if the member still owes engagement.
 - AI screenshot checks are not foolproof and have not been tested on real Instagram screenshots yet. Try it on a test bot first.
 
