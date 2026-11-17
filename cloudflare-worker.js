@@ -6,11 +6,17 @@ const HOUR_MS = 60 * 60 * 1000;
 const WARN_AFTER_MS = 24 * HOUR_MS; // members have 24 hours to engage; checked at the next 21:00 Georgia run
 const CLOSE_AFTER_MS = 48 * HOUR_MS; // links stay open for catch-up for 48 hours, then close
 
-const RULES_TEXT = "💗 STAR LINKS RULES\n\n1. Like, save and comment on every post dropped in the Links chat.\n2. Leave a meaningful, relevant comment (at least 4 words) unless the post says otherwise.\n3. You have 24 hours. Every day at 21:00 Georgia time the bot checks every link older than 24 hours and warns members who did not engage. Links stay open for catch-up for 48 hours.\n4. Report your engagement privately to the bot: /done TASK_ID | your comment, then /confirm TASK_ID after liking and saving.\n5. Engage first, then drop your own post. If you still owe engagement on other members' posts, your link is deleted and you get a private message.\n6. One Instagram link every 24 hours unless an admin approves an exception.\n7. 5 warnings in one calendar month means a posting limit until next month.\n\nNote: Instagram does not let the bot see likes or saves, so engagement is self-reported and admins can spot-check.";
+const RULES_TEXT = "💗 STAR LINKS RULES\n\n1. Like, save and comment on every post dropped in the Links chat.\n2. Leave a meaningful, relevant comment (at least 4 words) unless the post says otherwise.\n3. You have 24 hours. Every day at 21:00 Georgia time the bot checks every link older than 24 hours and warns members who did not engage. Links stay open for catch-up for 48 hours.\n4. Report your engagement privately to the bot: /done TASK_ID | your comment, then send 2 screenshots (the post with the red heart and filled save icon, and your comment). The bot checks them; if unsure, an admin does.\n5. Engage first, then drop your own post. If you still owe engagement on other members' posts, your link is deleted and you get a private message.\n6. One Instagram link every 24 hours unless an admin approves an exception.\n7. 5 warnings in one calendar month means a posting limit until next month.\n\nNote: Instagram does not let the bot see likes or saves, so the screenshots are the proof.";
 const WELCOME_TEXT = "👋 Welcome to Star Links!\n\nPress /start here in this chat to open your menu, and read the rules below. The bot stays quiet in the group: reminders, warnings and your open posts all come to you privately here.\n\n" + RULES_TEXT;
 
+let PROOF_REQUIRED = true; // set per request from env.REQUIRE_PROOF ("0" turns proof checking off and goes back to self-reports)
+const PROOF_MODEL = "@cf/meta/llama-4-scout-17b-16e-instruct";
+const PROOF_PROMPT = "You are checking a screenshot taken in the Instagram app. Reply with ONLY a JSON object, no other text: {\"is_instagram\": true or false, \"heart_filled\": true, false or null (is the like heart RED and filled in on the post), \"saved_filled\": true, false or null (is the save/bookmark icon FILLED solid rather than just an outline), \"comment_visible\": true or false (is a written comment visible), \"comment_text\": string or null (the text of the most recent visible comment by the account owner who took the screenshot), \"comment_username\": string or null (the username shown next to that comment)}. Use null whenever you cannot clearly see something. Never guess.";
+
 function isCompleteReport(c) {
-  return !!(c && c.comment && c.comment.trim() && c.likesConfirmed && c.saveConfirmed);
+  if (!c || !c.comment || !c.comment.trim() || !c.likesConfirmed || !c.saveConfirmed) return false;
+  if (PROOF_REQUIRED) return ["verified", "admin_approved"].includes(c.proofStatus);
+  return true;
 }
 function hasCompleted(data, task, userId) {
   return (data.completions || []).some(c => Number(c.taskId) === Number(task.id) && String(c.userId) === String(userId) && isCompleteReport(c));
@@ -36,9 +42,88 @@ function tasksOwedBy(data, userId, nowMs, minAgeMs) {
     !hasCompleted(data, t, userId));
 }
 
+function toBase64(bytes) {
+  let out = "";
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) out += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  return btoa(out);
+}
+async function tgJson(env, method, payload) {
+  const r = await telegram(env, method, payload);
+  try { return await r.json(); } catch { return { ok: false }; }
+}
+function triBool(v) { return v === true || v === "true" ? true : (v === false || v === "false" ? false : null); }
+async function analyseScreenshot(env, fileId) {
+  // Returns {unavailable:true} if the AI could not give a usable answer; the proof then goes to an admin.
+  if (!env.AI || typeof env.AI.run !== "function") return { unavailable: true, why: "AI not connected" };
+  try {
+    const info = await tgJson(env, "getFile", { file_id: fileId });
+    if (!info.ok || !info.result || !info.result.file_path) return { unavailable: true, why: "file lookup failed" };
+    const res = await fetch("https://api.telegram.org/file/bot" + env.TELEGRAM_BOT_TOKEN + "/" + info.result.file_path);
+    if (!res.ok) return { unavailable: true, why: "download failed" };
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (!bytes.length || bytes.length > 3500000) return { unavailable: true, why: "image size" };
+    const out = await env.AI.run(PROOF_MODEL, {
+      messages: [{ role: "user", content: [{ type: "text", text: PROOF_PROMPT }, { type: "image_url", image_url: { url: "data:image/jpeg;base64," + toBase64(bytes) } }] }],
+      max_tokens: 300, temperature: 0
+    });
+    let j = out && out.response;
+    if (typeof j === "string") { const m = j.match(/\{[\s\S]*\}/); j = m ? JSON.parse(m[0]) : null; }
+    if (!j || typeof j !== "object") return { unavailable: true, why: "unreadable AI answer" };
+    return { ok: true, is_instagram: triBool(j.is_instagram), heart_filled: triBool(j.heart_filled), saved_filled: triBool(j.saved_filled),
+      comment_visible: triBool(j.comment_visible), comment_text: typeof j.comment_text === "string" ? j.comment_text : "", comment_username: typeof j.comment_username === "string" ? j.comment_username.replace(/^@/, "").toLowerCase() : "" };
+  } catch (err) {
+    console.error("Screenshot analysis failed:", String(err && err.message || err).slice(0, 200));
+    return { unavailable: true, why: "analysis error" };
+  }
+}
+function words(t) { return String(t || "").toLowerCase().replace(/[^\p{L}\p{N} ]/gu, " ").split(/\s+/).filter(w => w.length > 1); }
+function commentMatches(reported, seen) {
+  const want = words(reported);
+  if (!want.length) return true; // emoji-only comments: just require that a comment is visible
+  const have = new Set(words(seen));
+  const hit = want.filter(w => have.has(w)).length;
+  return hit / want.length >= 0.5;
+}
+function judgeProof(shots, reportedComment, profileUsername) {
+  if (shots.some(x => x.a.unavailable)) return { verdict: "review", note: "automatic check unavailable (" + (shots.find(x => x.a.unavailable).a.why || "unknown") + ")" };
+  const ig = shots.filter(x => x.a.is_instagram === true);
+  if (!ig.length) return shots.length >= 2 ? { verdict: "review", note: "screenshots did not look like Instagram" } : { verdict: "not_instagram" };
+  const likeSave = ig.some(x => x.a.heart_filled === true && x.a.saved_filled === true);
+  const commentShots = ig.filter(x => x.a.comment_visible === true && commentMatches(reportedComment, x.a.comment_text));
+  if (likeSave && commentShots.length) {
+    const seenUser = commentShots.map(x => x.a.comment_username).find(Boolean);
+    if (profileUsername && seenUser && seenUser !== profileUsername) return { verdict: "review", note: "comment username @" + seenUser + " does not match registered profile @" + profileUsername };
+    return { verdict: "ok" };
+  }
+  const missing = [];
+  if (!likeSave) missing.push("a screenshot of the post showing the RED heart and the FILLED save icon");
+  if (!commentShots.length) missing.push("a screenshot showing your comment (matching what you reported) under your username");
+  if (shots.length >= 4 || (shots.length >= 2 && ig.length >= 2)) return { verdict: "review", note: "AI could not confirm: missing " + missing.join(" and ") };
+  return { verdict: "need_more", missing };
+}
+async function profileUsernameFor(env, userId) {
+  const profiles = await loadGlobal(env, "memberProfiles", []);
+  const p = profiles.find(x => String(x.userId) === String(userId));
+  const m = p && String(p.url || "").match(/instagram\.com\/([A-Za-z0-9._]+)/i);
+  return m ? m[1].toLowerCase() : "";
+}
+async function setCompletionProof(env, dataChatId, taskId, userId, status) {
+  const data = await load(env, dataChatId);
+  const c = (data.completions || []).find(x => Number(x.taskId) === Number(taskId) && String(x.userId) === String(userId));
+  if (!c) return false;
+  c.proofStatus = status;
+  c.proofAt = dateNow();
+  if (["verified", "admin_approved"].includes(status)) { c.likesConfirmed = true; c.saveConfirmed = true; c.confirmedAt = dateNow(); }
+  await save(env, dataChatId, data);
+  return true;
+}
+const PROOF_ASK = "📸 Now send me 2 screenshots here in this chat:\n1) the post showing the RED heart and the FILLED save icon\n2) your comment visible under your username\n\nI check them within seconds. If I am not sure, an admin looks at them.";
+
 export default {
   async scheduled(controller, env, ctx) {
     const cron = controller.cron || "";
+    PROOF_REQUIRED = env.REQUIRE_PROOF !== "0";
     if (cron === "0 17 * * *") {
       // 17:00 UTC = 21:00 Georgia time (UTC+4, no daylight saving).
       ctx.waitUntil((async () => {
@@ -64,6 +149,7 @@ export default {
   },
   async fetch(request, env) {
     const url = new URL(request.url);
+    PROOF_REQUIRED = env.REQUIRE_PROOF !== "0";
     if (request.method === "GET" && url.pathname === "/setup") {
       if (!env.SETUP_KEY || url.searchParams.get("key") !== env.SETUP_KEY) return new Response("Not found", { status: 404 });
       if (!env.TELEGRAM_BOT_TOKEN || !env.WEBHOOK_SECRET || !env.LCS_DATA) return new Response("Missing required Worker secrets or KV binding.", { status: 500 });
@@ -297,7 +383,7 @@ async function processDailyCheck(env, now = new Date(), { dryRun = false } = {})
     for (const item of newlyIssued) {
       const count = monthlyWarnings(warnings, item.member.userId, monthKey(now)).length;
       await sendPrivate(env, item.member.userId,
-        "⚠️ Star Links warning " + count + "/5\n\nYou did not engage with Task #" + item.task.id + " (" + item.task.url + ") within 24 hours. A complete report needs a comment plus a like and save confirmation: /done " + item.task.id + " | your comment, then /confirm " + item.task.id + ".\n\nThe link stays open for catch-up until " + formatGeorgian(new Date(new Date(item.task.at).getTime() + CLOSE_AFTER_MS).toISOString()) + ", but this warning stays recorded. If this is a mistake, contact an admin.");
+        "⚠️ Star Links warning " + count + "/5\n\nYou did not engage with Task #" + item.task.id + " (" + item.task.url + ") within 24 hours. A complete report needs your comment plus proof screenshots: /done " + item.task.id + " | your comment, then send the screenshots.\n\nThe link stays open for catch-up until " + formatGeorgian(new Date(new Date(item.task.at).getTime() + CLOSE_AFTER_MS).toISOString()) + ", but this warning stays recorded. If this is a mistake, contact an admin.");
       if (count >= 5) {
         const limits = await loadGlobal(env, "limits", {});
         limits[String(item.member.userId)] = { untilMonth: monthKey(now), reason: "Reached 5 warnings in one calendar month", at: now.toISOString() };
@@ -501,12 +587,51 @@ async function handleUpdate(update, env) {
       await save(env, chatId, roster);
     }
   }
+  if (chat.type === "private" && user && msg.photo && msg.photo.length) {
+    const state = await loadGlobal(env, "proofState:" + user.id, null);
+    if (!state || !state.taskId) return reply(env, chatId, "📸 To submit proof, first send /done TASK_ID | your comment, then send the screenshots.");
+    const dataChatId = env.LINK_CHAT_ID || chatId;
+    const largest = msg.photo[msg.photo.length - 1];
+    const used = await loadGlobal(env, "usedProofImages", []);
+    if (used.includes(largest.file_unique_id)) return reply(env, chatId, "⚠️ That exact screenshot was already submitted before. Please send a fresh screenshot for this post.");
+    const analysis = await analyseScreenshot(env, largest.file_id);
+    state.shots.push({ fileId: largest.file_id, uniqueId: largest.file_unique_id, a: analysis });
+    used.push(largest.file_unique_id);
+    await saveGlobal(env, "usedProofImages", used.slice(-2000));
+    const profileUser = await profileUsernameFor(env, user.id);
+    const judged = judgeProof(state.shots, state.comment, profileUser);
+    if (judged.verdict === "ok") {
+      await setCompletionProof(env, dataChatId, state.taskId, user.id, "verified");
+      await saveGlobal(env, "proofState:" + user.id, null);
+      return reply(env, chatId, "✅ Verified! Task #" + state.taskId + " is complete: comment, like and save all confirmed. You can post your own link now if you have nothing else outstanding.");
+    }
+    if (judged.verdict === "not_instagram") {
+      await saveGlobal(env, "proofState:" + user.id, { ...state, shots: [] });
+      return reply(env, chatId, "🤔 That doesn't look like an Instagram screenshot. Please send a screenshot taken inside the Instagram app.");
+    }
+    if (judged.verdict === "need_more") {
+      await saveGlobal(env, "proofState:" + user.id, state);
+      return reply(env, chatId, "📸 Got it. Still needed: " + judged.missing.join(" and ") + ".");
+    }
+    // verdict === "review": an admin decides.
+    const proofs = await loadGlobal(env, "proofs", []);
+    const proof = { id: proofs.length ? Math.max(...proofs.map(x => x.id || 0)) + 1 : 1, taskId: state.taskId, userId: user.id, name: displayUser(user), comment: state.comment, fileIds: state.shots.map(x => x.fileId), note: judged.note, status: "pending", at: dateNow() };
+    proofs.push(proof);
+    await saveGlobal(env, "proofs", proofs.slice(-500));
+    await setCompletionProof(env, dataChatId, state.taskId, user.id, "pending_admin");
+    await saveGlobal(env, "proofState:" + user.id, null);
+    if (env.WARNING_CHAT_ID) {
+      await reply(env, env.WARNING_CHAT_ID, "🔎 PROOF NEEDS REVIEW #" + proof.id + "\nMember: " + proof.name + " (ID " + user.id + ")\nTask: #" + proof.taskId + "\nTheir comment: " + proof.comment + "\nWhy: " + proof.note + "\n\nApprove: /proofok " + proof.id + "\nReject: /proofno " + proof.id + " | reason");
+      for (const fid of proof.fileIds.slice(0, 4)) await telegram(env, "sendPhoto", { chat_id: env.WARNING_CHAT_ID, photo: fid, caption: "Proof #" + proof.id });
+    }
+    return reply(env, chatId, "🕵️ I couldn't fully confirm those automatically, so an admin will check them. You'll get a message here once it's reviewed.");
+  }
   const deepStart = chat.type === "private" ? text.match(/^\/start(?:@\w+)?(?:\s+(post|posts|members|admins|rules|warnings|chat|saves))?(?:\s|$)/i) : null;
   if (deepStart && deepStart[1]) {
     const section = deepStart[1].toLowerCase();
     if (section === "post") {
       await saveGlobal(env, "postDraft:" + user.id, { state: "awaiting_link", at: dateNow() });
-      return reply(env, chatId, "📸 SUBMIT YOUR INSTAGRAM POST\n\nSend your Instagram post or Reel link here privately. Add any special comment instructions after the link (optional).\n\nThe bot checks your 24-hour posting eligibility and queues your post for admin review. Review usually takes around 3–5 minutes, but approval is not automatic.");
+      return reply(env, chatId, "📸 SUBMIT YOUR INSTAGRAM POST\n\nSend your Instagram post or Reel link here privately. Add any special comment instructions after the link (optional).\n\nIf you have engaged with every earlier post (screenshots verified), the bot posts your link in the Links chat straight away. Otherwise it tells you what is still outstanding.");
     }
     if (section === "posts") {
       if (!env.LINK_CHAT_ID) return reply(env, chatId, "⚠️ The Posts menu is not connected yet. The bot admin needs to configure LINK_CHAT_ID in Cloudflare.");
@@ -523,7 +648,7 @@ async function handleUpdate(update, env) {
         if (hours > 0) return hours + "h " + minutes + "m left";
         return minutes + "m left";
       };
-      const body = ownOpen.map((t, i) => (i + 1) + ") " + t.url + "\n   ⏳ " + timeLeft(t.deadline) + " · ID #" + t.id + "\n   Comment report: /done " + t.id + " | your comment\n   After liking + saving: /confirm " + t.id).join("\n\n");
+      const body = ownOpen.map((t, i) => (i + 1) + ") " + t.url + "\n   ⏳ " + timeLeft(t.deadline) + " · ID #" + t.id + "\n   Report: /done " + t.id + " | your comment, then send the 2 screenshots").join("\n\n");
       return reply(env, chatId, body ? "📋 YOUR OPEN POSTS\nOne compact list — complete each post within its deadline.\n\n" + body : "💗 You have no open posts to engage with right now.");
     }
     if (!env.LINK_CHAT_ID) return reply(env, chatId, "⚠️ This menu is not connected yet. The bot admin needs to configure LINK_CHAT_ID in Cloudflare.");
@@ -557,7 +682,7 @@ async function handleUpdate(update, env) {
         ];
         return telegram(env, "sendMessage", {
           chat_id: chatId,
-          text: "🛠 STAR LINKS ADMIN PANEL\n\n/admin — reopen admin controls\n/report — daily task summary\n/tracked — latest tracked posts privately\n/check TASK_ID — task reports\n/dailycheck — preview who would be warned (/dailycheck run to apply)\n/warnings — monthly warning summary\n/warn USER_ID | reason — issue a warning\n/reviewposts — pending submissions\n/approve TASK_ID — publish an approved submission\n/reject TASK_ID | reason — reject a submission\n/evidence — review Saves submissions\n/flags — review flagged comments\n\nUse the menu below to navigate the community sections.\n\nGitHub repository: https://github.com/maarch27/lcs-engagement-tracker",
+          text: "🛠 STAR LINKS ADMIN PANEL\n\n/admin — reopen admin controls\n/report — daily task summary\n/tracked — latest tracked posts privately\n/check TASK_ID — task reports\n/dailycheck — preview who would be warned (/dailycheck run to apply)\n/proofs — screenshots waiting for review (/proofok ID, /proofno ID | reason)\n/warnings — monthly warning summary\n/warn USER_ID | reason — issue a warning\n/reviewposts — pending submissions\n/approve TASK_ID — publish an approved submission\n/reject TASK_ID | reason — reject a submission\n/evidence — review Saves submissions\n/flags — review flagged comments\n\nUse the menu below to navigate the community sections.\n\nGitHub repository: https://github.com/maarch27/lcs-engagement-tracker",
           disable_web_page_preview: true,
           reply_markup: { inline_keyboard: adminRows }
         });
@@ -599,6 +724,7 @@ async function handleUpdate(update, env) {
   if (text.startsWith("/rules")) return reply(env, chatId, RULES_TEXT);
   // Warning/evidence commands are backed by shared KV records so the saves chat and main group can share moderation history.
   if (text.startsWith("/confirm")) {
+    if (PROOF_REQUIRED) return reply(env, chatId, "📸 Likes and saves are now confirmed with screenshots instead of /confirm.\n\nSend /done TASK_ID | your comment, then send the 2 screenshots here.");
     const match = text.match(/^\/confirm(?:@\w+)?\s+(\d+)$/);
     if (!match) return reply(env, chatId, "Format: /confirm TASK_ID — use this after you have liked and saved the post.");
     const taskId = Number(match[1]);
@@ -618,6 +744,31 @@ async function handleUpdate(update, env) {
     }
     await save(env, dataChatId, data);
     return reply(env, chatId, `💗 Like/save confirmation recorded for task #${taskId}. This is a self-report; the bot cannot verify Instagram actions directly.`);
+  }
+  if (text.startsWith("/proofs") || text.startsWith("/proofok") || text.startsWith("/proofno")) {
+    if (!(await isAdmin(env, env.LINK_CHAT_ID || chatId, user.id, user.username))) return reply(env, chatId, "Only admins can review proofs.");
+    const proofs = await loadGlobal(env, "proofs", []);
+    if (text.startsWith("/proofs")) {
+      const pending = proofs.filter(x => x.status === "pending");
+      return reply(env, chatId, pending.length ? "🔎 PROOFS WAITING FOR REVIEW\n\n" + pending.map(x => "#" + x.id + " · " + x.name + " · Task #" + x.taskId + "\n" + x.note + "\n/proofok " + x.id + "   /proofno " + x.id + " | reason").join("\n\n") : "💗 No proofs waiting for review.");
+    }
+    const ok = text.startsWith("/proofok");
+    const m = text.match(ok ? /^\/proofok(?:@\w+)?\s+(\d+)\s*$/ : /^\/proofno(?:@\w+)?\s+(\d+)\s*\|\s*(.+)$/s);
+    if (!m) return reply(env, chatId, ok ? "Format: /proofok PROOF_ID" : "Format: /proofno PROOF_ID | reason");
+    const proof = proofs.find(x => x.id === Number(m[1]));
+    if (!proof) return reply(env, chatId, "I couldn't find that proof.");
+    if (proof.status !== "pending") return reply(env, chatId, "That proof was already reviewed (" + proof.status + ").");
+    proof.status = ok ? "approved" : "rejected";
+    proof.reviewedBy = user.id; proof.reviewedAt = dateNow();
+    await saveGlobal(env, "proofs", proofs);
+    const dataChatId = env.LINK_CHAT_ID || chatId;
+    await setCompletionProof(env, dataChatId, proof.taskId, proof.userId, ok ? "admin_approved" : "rejected");
+    if (ok) await sendPrivate(env, proof.userId, "✅ An admin approved your proof for Task #" + proof.taskId + ". It is complete.");
+    else {
+      await saveGlobal(env, "proofState:" + proof.userId, { taskId: proof.taskId, comment: proof.comment, shots: [], at: dateNow() });
+      await sendPrivate(env, proof.userId, "❌ Your proof for Task #" + proof.taskId + " was not accepted.\nReason: " + m[2].trim().slice(0, 300) + "\n\n" + PROOF_ASK);
+    }
+    return reply(env, chatId, (ok ? "✅ Proof #" : "❌ Proof #") + proof.id + (ok ? " approved." : " rejected.") + " The member was notified privately.");
   }
   if (text.startsWith("/dailycheck")) {
     if (!(await isAdmin(env, env.LINK_CHAT_ID || chatId, user.id, user.username))) return reply(env, chatId, "Only admins can run the daily check.");
@@ -904,8 +1055,12 @@ async function handleUpdate(update, env) {
     // Record the comment report, but explicitly ask members to confirm likes and saves too.
     const previous = data.completions.find(c => c.taskId === taskId && String(c.userId) === String(user.id));
     data.completions = data.completions.filter(c => !(c.taskId === taskId && String(c.userId) === String(user.id)));
-    data.completions.push({ taskId, userId: user.id, name: nameOf(user), comment: comment.slice(0,500), likesConfirmed: !!(previous && previous.likesConfirmed), saveConfirmed: !!(previous && previous.saveConfirmed), at: dateNow(), confirmedAt: previous && previous.confirmedAt });
+    data.completions.push({ taskId, userId: user.id, name: nameOf(user), comment: comment.slice(0,500), likesConfirmed: !!(previous && previous.likesConfirmed), saveConfirmed: !!(previous && previous.saveConfirmed), proofStatus: PROOF_REQUIRED ? undefined : (previous && previous.proofStatus), at: dateNow(), confirmedAt: previous && previous.confirmedAt });
     await save(env, dataChatId, data);
+    if (PROOF_REQUIRED) {
+      await saveGlobal(env, "proofState:" + user.id, { taskId, comment: comment.slice(0, 500), shots: [], at: dateNow() });
+      return reply(env, chatId, "💗 Comment recorded for task #" + taskId + ".\n\n" + PROOF_ASK);
+    }
     return reply(env, chatId, `💗 Comment report recorded for task #${taskId}.\n\n⚠️ After liking and saving, send /confirm ${taskId} to record those actions too.\n\nThe bot cannot verify Instagram likes or saves directly, so these records are self-reports, not proof.`);
   }
   if (chat.type === "private" && text.startsWith("/profile")) {
@@ -941,6 +1096,13 @@ async function handleUpdate(update, env) {
         await saveGlobal(env, "postDraft:" + user.id, null);
         return reply(env, chatId, "⏳ You can submit another post after " + formatGeorgian(availableAt.toISOString()) + ". Contact an admin if you need an exception.");
       }
+      // Engage first, then post: the bot only publishes the link once every earlier post has verified proof. Admins are exempt.
+      const isAdm = await isAdmin(env, env.LINK_CHAT_ID, user.id, user.username);
+      const owedNow = isAdm ? [] : tasksOwedBy(data, user.id, Date.now(), 0);
+      if (owedNow.length) {
+        await saveGlobal(env, "postDraft:" + user.id, null);
+        return reply(env, chatId, "🛑 Not yet. You still need to engage with " + owedNow.length + " post(s) before yours can go up:\n\n" + owedNow.slice(0, 10).map(t => "• Task #" + t.id + " — " + t.url + "\n  /done " + t.id + " | your comment, then send the screenshots").join("\n") + "\n\nOnce they're all verified, send your link again.");
+      }
       if (approval && !approval.used) {
         approvals[String(user.id)] = { ...approval, used: true, usedAt: dateNow() };
         await saveGlobal(env, "postApprovals", approvals);
@@ -952,12 +1114,22 @@ async function handleUpdate(update, env) {
       else if (/repost/i.test(instructionText)) instruction = "ALL + REPOST";
       const id = data.nextId++;
       const createdAt = dateNow();
-      const deadline = new Date(Date.now() + 24*60*60*1000).toISOString();
-      data.tasks.push({ id, chatId: env.LINK_CHAT_ID, messageId: null, url: postLink, instruction, instructionText, posterId: user.id, posterName: displayUser(user), at: createdAt, cycle: georgianCycle(new Date(createdAt)), deadline, status: "pending_review" });
+      const deadline = new Date(Date.now() + WARN_AFTER_MS).toISOString();
+      const task = { id, chatId: env.LINK_CHAT_ID, messageId: null, url: postLink, instruction, instructionText, posterId: user.id, posterName: displayUser(user), at: createdAt, cycle: georgianCycle(new Date(createdAt)), deadline, status: "active" };
+      const botUsername = await loadGlobal(env, "botUsername", "");
+      const botUrl = botUsername ? "https://t.me/" + botUsername : "";
+      const how = instructionText || (instruction === "EMOJI_ONLY" ? "Emoji-only comment" : "Like, save and leave a meaningful, relevant comment");
+      const published = await tgJson(env, "sendMessage", {
+        chat_id: env.LINK_CHAT_ID, disable_web_page_preview: false,
+        text: "🔥 NEW POST — shared by " + task.posterName + "\n📸 " + postLink + "\n📝 " + how + "\n\n⏳ Engage within 24 hours. Task #" + id + "\nReport privately in the bot: /done " + id + " | your comment, then send the 2 screenshots.",
+        ...(botUrl ? { reply_markup: { inline_keyboard: [[{ text: "📋 My open posts", url: botUrl + "?start=posts" }]] } } : {})
+      });
+      if (published.ok && published.result) { task.messageId = published.result.message_id; task.publishedChatId = env.LINK_CHAT_ID; task.publishedMessageId = published.result.message_id; }
+      data.tasks.push(task);
       await save(env, env.LINK_CHAT_ID, data);
       await saveGlobal(env, "postDraft:" + user.id, null);
-      if (env.WARNING_CHAT_ID) await reply(env, env.WARNING_CHAT_ID, "🕵️ NEW POST AWAITING REVIEW\nMember: " + displayUser(user) + " (ID " + user.id + ")\nTask: #" + id + "\n" + postLink + (instructionText ? "\nInstructions: " + instructionText : "") + "\nReview with /reviewposts, then /approve " + id + " or /reject " + id + " | reason.");
-      return reply(env, chatId, "✅ Your Instagram post was submitted privately for review.\n\n📸 " + postLink + "\nTask ID: #" + id + "\nInstructions: " + (instructionText || "Standard engagement: like, save and leave a meaningful relevant comment.") + "\n\n⏳ Review estimate: 3–5 minutes. This is not automatic verification; an admin must approve the post before it appears in the Links group.\n\nYou may submit another post after: " + formatGeorgian(deadline));
+      if (!published.ok) return reply(env, chatId, "⚠️ I saved your post as Task #" + id + " but couldn't post it in the Links chat. Make sure the bot is a member and admin there, then tell an admin.");
+      return reply(env, chatId, "✅ Your post is live in the Links chat as Task #" + id + ".\n\n📸 " + postLink + "\n\nMembers have 24 hours to engage. You can submit another post after: " + formatGeorgian(deadline));
     }
   }
   if (chat.type === "private") {
@@ -1002,7 +1174,7 @@ async function handleUpdate(update, env) {
   const graceMs = (Number(env.ENGAGE_GRACE_HOURS) >= 0 && env.ENGAGE_GRACE_HOURS !== undefined && env.ENGAGE_GRACE_HOURS !== "" ? Number(env.ENGAGE_GRACE_HOURS) : 2) * HOUR_MS;
   const owed = admin ? [] : tasksOwedBy(data, user.id, Date.now(), graceMs);
   if (owed.length) {
-    const lines = owed.slice(0, 10).map(t => "• Task #" + t.id + " — " + t.url + "\n  /done " + t.id + " | your comment, then /confirm " + t.id).join("\n");
+    const lines = owed.slice(0, 10).map(t => "• Task #" + t.id + " — " + t.url + "\n  /done " + t.id + " | your comment, then the screenshots").join("\n");
     return removeLink("🛑 Your link was removed from Links.\n\nYou need to engage first, then drop your post. You still owe engagement on " + owed.length + " post(s):\n\n" + lines + (owed.length > 10 ? "\n…and " + (owed.length - 10) + " more (see /posts)" : "") + "\n\nWhen you have commented, liked and saved them all, post your link again.");
   }
   if (approval && !approval.used) {
